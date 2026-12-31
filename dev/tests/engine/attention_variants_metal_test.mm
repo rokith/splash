@@ -797,7 +797,8 @@ void checkTreeVerify(metal::MetalBackend &backend, kv::Format format, bool int8Q
 // The tree rows of no lane hold 0xFF, so that a lane that took another's would show.
 void checkRaggedTreeVerify(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
                            ops::AttentionVariant variant, const std::array<uint32_t, 8> &histories) {
-  constexpr uint32_t kRows = SPLASH_TARGET_VERIFY_ROWS, kLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
+  // A step holds SPLASH_MAXIMUM_STEP_ROWS rows in all: at the widest verify block, 16 lanes.
+  constexpr uint32_t kRows = SPLASH_TARGET_VERIFY_ROWS, kLanes = SPLASH_MAXIMUM_STEP_ROWS / kRows;
   const std::vector<uint32_t> blockRows = test::tiled(std::array<uint32_t, 8>{16, 5, 9, 12, 11, 1, 3, 7}, kLanes);
   const Case data = makeCase(backend, format, int8Queries, variant, kLanes, kRows, test::tiled(histories, kLanes));
   const Staging staging = stage(backend, data, 0, kRows, kPageTokens);

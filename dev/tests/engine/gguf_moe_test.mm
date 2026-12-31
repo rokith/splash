@@ -144,19 +144,26 @@ double silu(double value) { return value / (1.0 + std::exp(-value)); }
 double sqrtSoftplus(double value) {
   return std::sqrt(std::max(value, 0.0) + std::log1p(std::exp(-std::fabs(value))));
 }
+// A SwiGLU input as the experts clamp it: up to [-limit, limit], gate to at most limit (MoeShape::swigluLimit), none at 0.
+double clampUp(double value) {
+  return kShape.swigluLimit > 0 ? std::clamp(value, -double(kShape.swigluLimit), double(kShape.swigluLimit)) : value;
+}
+double clampGate(double value) {
+  return kShape.swigluLimit > 0 ? std::min(value, double(kShape.swigluLimit)) : value;
+}
 // Where silu' = 0.
 constexpr double kSiluArgmin = -1.2784645427610738;
 // The up factor u or c tanh(u / c), times the gate factor silu(g) or c tanh(g / c) sigmoid(g), least at kGateArgmin.
 // Without a gate relu(16 tanh(u / 16))^2 alone.
 double upFactor(double u) {
   if (!kShape.gated()) return std::pow(16 * std::tanh(std::max(u, 0.0) / 16), 2);
-  return kShape.upSoftcap ? kShape.upSoftcap * std::tanh(u / kShape.upSoftcap) : u;
+  return kShape.upSoftcap ? kShape.upSoftcap * std::tanh(u / kShape.upSoftcap) : clampUp(u);
 }
 // An up's sum as its factor takes it: rounded beside a gate alone.
 double activated(double u) { return kShape.gated() ? bf16(u) : u; }
 double gateFactor(double g) {
   if (!kShape.gated()) return 1;
-  return kShape.gateSoftcap ? kShape.gateSoftcap * std::tanh(g / kShape.gateSoftcap) / (1.0 + std::exp(-g)) : silu(g);
+  return kShape.gateSoftcap ? kShape.gateSoftcap * std::tanh(g / kShape.gateSoftcap) / (1.0 + std::exp(-g)) : silu(clampGate(g));
 }
 // At a gate softcap of 4.
 constexpr double kGateArgmin = GGUF_MOE_GATE_SOFTCAP == 4 ? -1.218755728162627 : kSiluArgmin;
@@ -998,14 +1005,17 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
     }
     // A softmax weight moves by at most twice the largest score error, a sigmoid by its own, over a sum by twice it.
     const auto routed = [&](uint32_t rank) { return selected[r * kRoutes + rank]; };
+    // A biased (sqrt-softplus) router's weight leaves out the selection bias, and its error is the
+    // interval of the sqrt-softplus over the score's bounds, relative to that weight.
     const auto weight = [&](uint32_t rank) {
-      return kShape.router == splash::ops::MoeRouter::Softmax ? std::exp(score[routed(rank)] - score[routed(0)])
-                                                              : sigmoid(score[routed(rank)]);
+      const double s = score[routed(rank)];
+      if (kBiasedRouter) return sqrtSoftplus(s);
+      return kShape.router == splash::ops::MoeRouter::Softmax ? std::exp(s - score[routed(0)]) : sigmoid(s);
     };
     double denominator = 0, scoreError = 0;
     for (uint32_t rank = 0; rank < kTopK; ++rank) {
       denominator += weight(rank);
-      scoreError = std::max(scoreError, bound[routed(rank)]);
+      scoreError = std::max(scoreError, kBiasedRouter ? keyBound[routed(rank)] / weight(rank) : bound[routed(rank)]);
     }
     for (uint32_t rank = 0; rank < kTopK; ++rank) {
       const double want = weight(rank) / denominator * kShape.routedScale * kShape.routeScale;
