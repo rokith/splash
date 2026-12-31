@@ -322,21 +322,31 @@ uint32_t draftStepLanes(const RuntimeGeometry &geometry, const ops::ExecutionPla
   const auto &d = geometry.draft;
   const auto &t = geometry.target;
   const uint32_t rows = lanes * operators.draftBlockRows(d.longestBlock, lanes);
-  uint32_t storage = operators.draftLinear().storageRows(rows, draftShape(d.dynamicSize, d.hiddenSize));
-  for (const auto &[output, input] : {std::pair{d.qkvSize, d.hiddenSize},
-                                      {d.hiddenSize, d.attentionSize}, {d.intermediateSize, d.hiddenSize},
-                                      {d.hiddenSize, d.intermediateSize}, {d.hiddenSize, d.targetHiddenSize()},
-                                      {d.contextKvSize(), d.hiddenSize}})
-    storage = std::max(storage, operators.draftLinear().storageRows(rows, draftShape(output, input, d.fractionalQ4)));
-  // The lanes' packed proposal rows go through the selector and the vocabulary head, whole or as a subset's view.
-  const uint32_t proposals = rows - lanes;
-  storage = std::max(storage, operators.draftLinear().storageRows(proposals, draftShape(d.selectorRank, d.hiddenSize)));
-  for (const ops::ProjectionShape &shape : t.decodeProjections)
-    if (shape.inputSize == t.hiddenSize &&
-        (shape.outputSize == t.vocabularySize || shape.outputSize == t.draftVocabulary.columns(t.vocabularySize) ||
-         (t.narrowDraftVocabulary != ops::DraftVocabulary{} &&
-          shape.outputSize == t.narrowDraftVocabulary.columns(t.vocabularySize))))
-      storage = std::max(storage, operators.decodeLinear().storageRows(proposals, shape));
+  uint32_t storage = rows;
+  // A DSpark's DFlash2 sizes are zero and its own projections run on scratch of its own (DSparkDraft);
+  // a model without a draft has neither. Neither has DFlash2 draft rows to plan, as in 1.7.7.
+  if (d.dflash()) {
+    storage = std::max(storage, operators.draftLinear().storageRows(rows, draftShape(d.dynamicSize, d.hiddenSize)));
+    for (const auto &[output, input] : {std::pair{d.qkvSize, d.hiddenSize},
+                                        {d.hiddenSize, d.attentionSize}, {d.intermediateSize, d.hiddenSize},
+                                        {d.hiddenSize, d.intermediateSize}, {d.hiddenSize, d.targetHiddenSize()},
+                                        {d.contextKvSize(), d.hiddenSize}})
+      storage = std::max(storage, operators.draftLinear().storageRows(rows, draftShape(output, input, d.fractionalQ4)));
+    // The lanes' packed proposal rows go through the selector and the vocabulary head, whole or as a subset's view.
+    const uint32_t proposals = rows - lanes;
+    storage = std::max(storage, operators.draftLinear().storageRows(proposals, draftShape(d.selectorRank, d.hiddenSize)));
+  }
+  // The target's vocabulary head and the draft's view of its subset's rows, as the target's weights give them
+  // (QwenTargetGeometry::finish). A DSpark's head runs over its whole block rows, a DFlash2's over its proposals.
+  if (d.present()) {
+    const uint32_t headRows = d.dflash() ? rows - lanes : rows;
+    for (const ops::ProjectionShape &shape : t.decodeProjections)
+      if (shape.inputSize == t.hiddenSize &&
+          (shape.outputSize == t.vocabularySize || shape.outputSize == t.draftVocabulary.columns(t.vocabularySize) ||
+           (t.narrowDraftVocabulary != ops::DraftVocabulary{} &&
+            shape.outputSize == t.narrowDraftVocabulary.columns(t.vocabularySize))))
+        storage = std::max(storage, operators.decodeLinear().storageRows(headRows, shape));
+  }
   const uint32_t block = operators.draftBlockRows(d.longestBlock, 1);
   return (storage + block - 1) / block;
 }
