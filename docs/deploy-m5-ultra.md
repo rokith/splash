@@ -1,6 +1,6 @@
 # 在 M5 Ultra 上部署 DeepSeek-V4.1-Flash
 
-本文说明本分支（`feat/ds41-1.7.7`）的生产部署方式：从源码编译、准备权重、装配模型目录、用 launchd 常驻服务、验收，以及升级和回退。适用版本为 `e7301b4a`。版本概况、性能和质量见 [README](../README.md)。
+本文说明本 fork（`main` 分支，自 `feat/ds41-1.9.3` 合并而来，基于上游 1.9.3 与 HNRow 的 DeepSeek-V4.1-Flash 引擎）的生产部署方式：从源码编译、准备权重、装配模型目录、用 launchd 常驻服务、验收，以及升级和回退。下文来自原分支 `e7301b4a` 的部署记录，提交号只是示例；步骤、路径和参数同样适用于本 fork。版本概况与移植记录见 [README](../README.md) 和 [ds41-port-notes.md](ds41-port-notes.md)。
 
 文中路径用 `~/llm` 作根目录，可以按需替换。命令都在部署机上执行，除非另有说明。
 
@@ -34,9 +34,9 @@ Engram 表约 189 GiB（193,365 MiB），不常驻内存，运行时从 SSD 流�
 ## 2. 编译
 
 ```bash
-git clone https://github.com/HNRow/splash.git ~/src/splash
+git clone https://github.com/rokith/splash.git ~/src/splash
 cd ~/src/splash
-git checkout feat/ds41-1.7.7
+git checkout main
 make -j8
 ```
 
@@ -362,7 +362,7 @@ pkill -TERM -f "[r]un-splash.sh"; rm -f $OPS/HOLD
 
 | 现象 | 原因与处理 |
 | --- | --- |
-| `DeepSeek-V4.1-Flash loads from a GGUF only` | 编译的不是本分支，切到 `feat/ds41-1.7.7` 重新编译 |
+| `DeepSeek-V4.1-Flash loads from a GGUF only` | 编译的不是本 fork，切到 `main` 重新编译 |
 | `DeepSeek-V4.1 runs with its Engram tables streaming, which these weights do not` | 引擎早于原生权重的 Engram 流式支持，同样需要换成本分支 |
 | 启动后 launchd 反复重启 | 查看 `splash.stderr.log` 中最后一条异常。先回退 env 文件，再排查 |
 | 客户端首包慢约 1.5 秒 | 用 `<名字>.local` 访问时，部分客户端先尝试 IPv6 链路本地地址，被拒后才回退到 IPv4。服务只监听 IPv4，可以直接用 IPv4 地址加 Host 头访问 |
