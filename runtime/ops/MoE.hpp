@@ -21,8 +21,10 @@
 namespace splash::ops {
 
 // Both select by score, the lower expert id among equals. SigmoidNormalized weighs by sigmoid(score)
-// over the selected experts' sum plus 1e-20, in fp32.
-enum class MoeRouter : uint8_t { Softmax, SigmoidNormalized };
+// over the selected experts' sum plus 1e-20, in fp32. SqrtSoftplusNormalized (DeepSeek-V4.1's) selects by
+// sqrt(softplus(score)) plus the block's selection bias and weighs each expert by it over the selected
+// experts' sum plus 1e-20, times MoeShape::routeScale.
+enum class MoeRouter : uint8_t { Softmax, SigmoidNormalized, SqrtSoftplusNormalized };
 // SwiGlu: down(silu(gate x) * up x). ClampedSquare: down(relu(16 tanh(up x / 16))^2), an expert without a gate.
 enum class ExpertActivation : uint8_t { SwiGlu, ClampedSquare };
 
@@ -49,6 +51,9 @@ inline constexpr std::array kCompiledMoeRoutings{
                        true, 4, 25, "_softcap4_25"},
     CompiledMoeRouting{MoeRouter::SigmoidNormalized, 0, false, SPLASH_MOE_WIDE_EXPERT_SLOTS, "_sigmoid_biased_s0",
                        "_s0", true, 0, 0, "_relu2c16", ExpertActivation::ClampedSquare},
+    // DeepSeek-V4.1's: a biased sqrt-softplus router, and an ungated shared
+    // expert of the routed experts' width.
+    CompiledMoeRouting{MoeRouter::SqrtSoftplusNormalized, 1, false, SPLASH_MOE_WIDE_EXPERT_SLOTS, "_sqrtsoftplus_s1", ""},
 };
 
 static_assert(std::ranges::all_of(kCompiledMoeRoutings,
@@ -67,6 +72,12 @@ struct MoeShape final {
   uint32_t expertsPerToken = 0;
   uint32_t expertIntermediateSize = 0;
   MoeRouter router = MoeRouter::Softmax;
+  // The factor of the routed experts' weights (DeepSeek-V4.1's 1.5).
+  float routeScale = 1.0f;
+  // The SwiGLU clamp of every expert, routed and shared: up to [-limit,
+  // limit] and gate to at most limit before silu(gate) * up (DeepSeek-V4.1's
+  // 10); 0 for none.
+  float swigluLimit = 0.0f;
   uint32_t sharedSlices = 1;
   bool sharedGate = true;
   // The average routes an expert from which a chunk's int8 passes pay, 0 where none may run (moeInt8Routes).
@@ -77,6 +88,16 @@ struct MoeShape final {
   // Most routed expert tensors decode by grid lookups (moeGridLookupExperts).
   bool gridLookupExperts = false;
   // Ranks by sigmoid(score) plus the expert's bias and scales the weights by routedScale, else 1.
+  // Whether every block's experts are resident and in a routing and formats
+  // the int8 expert passes take (moeInt8Experts and RuntimeGeometry::from):
+  // its prefill plans then run the int8 passes and size their scratch
+  // (MoeConfig::int8Passes).
+  bool int8Experts = false;
+  // 标识 INT8 专家预填充通道是否支持 64 行融合宽瓦片（单共享切片 MXFP4 / MXFP4+Q8_0）。
+  bool int8WideTile = false;
+  // A biased selection ranks the experts by sigmoid(score) plus each one's
+  // bias (BlockMoeWeights::selectionBias) and scales its weights by
+  // routedScale, which is 1 for every other selection.
   bool selectionBias = false;
   float routedScale = 1.0f;
   // Of the SwiGLU's gate factor and up value; 0 for silu(gate) * up.
@@ -123,8 +144,14 @@ struct MoeShape final {
   bool operator==(const MoeShape &) const = default;
 };
 
-// routed: slots * N rows of K inputs. shared: slice s's rows are s * N on, or a down's column
-// window s, in a format of their own.
+// A GGUF expert projection: the routed experts' format and size, slots * N
+// rows of K inputs, whose planes the block's chunks hold (ExpertChunks; a
+// resident block's routed planes are its one chunk's, an expert store's
+// those of its slots, each of which keeps an expert's planes together), and
+// the shared expert's segment, whose format may differ, of its sharedSlices
+// slices' N rows each in their order (the rows of slice s of a shared gate or
+// up, rows s * N on; the column window s of a shared down, which a planner
+// lays out so: gguf::TensorRows::windows).
 struct BlockExpertProjection final {
   QuantizedSegment routed;
   QuantizedSegment shared;
@@ -140,7 +167,7 @@ public:
   // in chunks of chunkSlots, for experts that one load's passes alone read.
   [[nodiscard]] static ExpertChunks of(std::vector<metal::MetalBuffer> planes, uint32_t floorSlots,
                                        uint32_t chunkSlots, uint32_t slots, const QuantizedSegment &gate,
-                                       const QuantizedSegment &up, const QuantizedSegment &down, uint32_t guests = 0);
+                                       const QuantizedSegment &up, const QuantizedSegment &down, uint32_t guests = 0, uint32_t slotBytes = 0);
   static constexpr uint32_t kMostGuestChunks = 8;
 
   // The live chunks' alone; null for a default value.
@@ -156,6 +183,9 @@ public:
   [[nodiscard]] uint32_t firstGuest() const noexcept { return floorSlots_ + (liveChunks() - 1) * chunkSlots_; }
   [[nodiscard]] uint32_t floorSlots() const noexcept { return floorSlots_; }
   [[nodiscard]] uint32_t chunkSlots() const noexcept { return chunkSlots_; }
+  // The bytes from a slot's planes to the next slot's, 0 for views of a
+  // region's slots of the projection's rows in turn.
+  [[nodiscard]] uint32_t slotBytes() const noexcept { return slotBytes_; }
   [[nodiscard]] bool empty() const noexcept { return !live_; }
   [[nodiscard]] uint32_t chunks() const noexcept { return live_ ? static_cast<uint32_t>(live_->planes.size()) : 0; }
   [[nodiscard]] uint32_t liveChunks() const noexcept {
@@ -190,6 +220,7 @@ private:
   uint32_t floorSlots_ = 0;
   uint32_t chunkSlots_ = 0;
   uint32_t slots_ = 0;
+  uint32_t slotBytes_ = 0;
   std::array<Routed, 3> routed_{}; // gate, up, down
 };
 
@@ -202,6 +233,10 @@ class MoeExpertStream;
 struct BlockMoeWeights final {
   QuantizedSegment router;           // [experts][hidden]
   QuantizedSegment sharedScalarGate; // [1][hidden]
+  // A biased selection's or SqrtSoftplusNormalized router's selection bias, F32 [experts].
+  metal::MetalBuffer selectionBias = {};
+  // DeepSeek-V4.1 视觉 token 专用路由偏置（F32 [experts]，缺失时为空缓冲并回退至 selectionBias）。
+  metal::MetalBuffer visualSelectionBias = {};
   BlockExpertProjection gate;
   BlockExpertProjection up;
   BlockExpertProjection down;
@@ -215,8 +250,6 @@ struct BlockMoeWeights final {
   // The slots of the experts routed, which the load's host step writes for the passes after it.
   metal::MetalBuffer loadSlotTable = {};
   ExpertChunks chunks = {};
-  // F32 [experts] (MoeShape::selectionBias).
-  metal::MetalBuffer selectionBias = {};
   // Views of the shared expert for a layer whose adapter updates it.
   Projection sharedGateProjection = {}, sharedUpProjection = {}, sharedDownProjection = {};
   bool sharedLora = false;
@@ -348,7 +381,7 @@ inline constexpr auto kMoeWorkspaceFields = [] {
 
 // Rows of a grouped tile. A row's bits are the same on every tile, but on the matrix tile for the grid lookup formats
 // and for a parted down pass.
-enum class MoeExpertTile : uint8_t { M8 = 8, M16 = 16, M32 = 32 };
+enum class MoeExpertTile : uint8_t { M8 = 8, M16 = 16, M32 = 32, M64 = 64 };
 
 // Column tiles a down threadgroup on the matrix tile runs in turn on a wide grid.
 inline constexpr uint8_t kMoeDownColumnTiles = 4;
@@ -418,6 +451,8 @@ struct MoeBuffers final {
   uint32_t lanes = 0;
   metal::MetalBuffer laneRows;
   metal::MetalBuffer routerInput{}; // none: input
+  // 预填充步逐行视觉掩码（uint8 [rows]，非零行选用 visualSelectionBias；纯文本与解码步为空）。
+  metal::MetalBuffer visualMask = {};
 };
 
 // What moe_combine reads (kernels/shared/moe.metal).
@@ -429,11 +464,54 @@ struct MoeCombine final {
   MoeCombineParams params{};
 };
 
+// A verify step's short convolution of its combined rows, which its combine
+// runs in its own dispatch (MoE::addCombineConvolution): of static taps
+// along the lanes' trees (`layout`, `rows`, `tree`; each lane's state
+// stateIn[l]), onto buffers.residual, fp32, rounded into buffers.output
+// (ShortConvOutput::RoundedSum), each row's combined input into the tape at
+// the state's columns. The bits the combine into MoeBuffers::output and that
+// convolution of it write, which is then unwritten.
+struct MoeCombineConvolution final {
+  ShortConvBuffers buffers;
+  ShortConvShape shape;
+  std::span<const metal::MetalBuffer> stateIn;
+  ShortConvState state;
+  metal::MetalBuffer layout;
+  LayoutRows rows;
+  metal::MetalBuffer tree;
+  metal::MetalBuffer tape;
+};
+
+// 分组多块预填充 MoE 单次派发支持的最大总行数（4 个 2048 行分块合并为 8192 行，将 384 专家权重读取量降低 4 倍）。
+inline constexpr uint32_t kMaximumGroupedMoeRows = 4u * SPLASH_PREFILL_TOKEN_BUDGET;
+
+// Routes and executes grouped experts from immutable weight views.
 struct MoE final {
   // 1 to SPLASH_PREFILL_EXPERT_ROWS rows.
   [[nodiscard]] static MoePlan plan(MoeShape shape, uint32_t rows, MoeConfig config);
   // A step is addRouting, a streamed block's load with addResident beside it, then addRouted. Steps that share a load
   // route first, then run in turn.
+  // 功能：构造支持跨分块合并（1 至 kMaximumGroupedMoeRows 行）的 MoE 预填充执行计划。
+  // 参数：shape MoE 形状；rows 合并总行数；config MoE 瓦片与精度配置。
+  // 返回值：对应规模的 MoePlan（含工作区字节数）。
+  [[nodiscard]] static MoePlan groupedPlan(MoeShape shape, uint32_t rows, MoeConfig config);
+  // 功能：计算跨分块合并 MoE（最多 maxRows 行）覆盖全部瓦片与可选 INT8 通道的工作区字节上界。
+  // 参数：shape MoE 形状；maxRows 合并最大行数（1..kMaximumGroupedMoeRows）；includeInt8 是否包含 INT8 激活暂存区。
+  // 返回值：覆盖所有合并瓦片路径的 MoeWorkspace 上界。
+  [[nodiscard]] static MoeWorkspace groupedWorkspace(MoeShape shape, uint32_t maxRows, bool includeInt8);
+  // A step's routing (addRouting: the router, the selection and the
+  // grouping into tiles), the load of its streamed experts, and its routed
+  // work (the gather but a narrow step's, MoePlan::narrow, the expert passes
+  // and the combine). A streamed block's runs the gather and the passes over
+  // the tiles of experts resident before the load beside it (addResident, as
+  // MoeExpertStream::addLoad's `beside`), the rest after it (addRouted); a
+  // resident block's runs all of it after the routing (addRouted). Steps
+  // that share a load (a prefill group's chunks,
+  // QwenTarget::addPrefillLayers) run their routings, one load of the union
+  // beside the first step's resident work, then each step's work through its
+  // combine before the next step's: they share the scratch their gathers and
+  // passes write, all but their routing. With `convolution` (a verify step's)
+  // the combine runs it on its rows (MoeCombineConvolution).
   static void addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers,
                          const BlockMoeWeights &weights, const MoePlan &plan);
   static void addResident(metal::CommandGraph &graph, const MoeBuffers &buffers,
@@ -450,15 +528,35 @@ struct MoE final {
   // a lane; convolution.buffers.input is unread, and only the tape's combined rows are written.
   static void addCombineConvolution(metal::CommandGraph &graph, const MoeCombine &combine,
                                     const ShortConvVerify &convolution);
+  static void addCombineConvolution(metal::CommandGraph &graph, const MoeCombine &combine,
+                                    const MoeCombineConvolution &convolution);
   // scores: fp32 [rows][routerWidth()]; selected, routingWeights: [rows][routesPerToken()]. The scalar
   // gate and the bias are unread unless the shape has them.
+  // The routing of `rows` rows of `input` by a block's `router`,
+  // `sharedScalarGate` (unread without shape.sharedGate) and `selectionBias`
+  // (unread without shape.selectionBias): the router's fp32
+  // scores in `scores` (rows of shape.routerWidth()), then each row's top-k
+  // experts and the shared slices with their routing weights in `selected`
+  // and `routingWeights` (shape.routesPerToken() per row). A
+  // SqrtSoftplusNormalized router ranks by `selectionBias` too.
   static void addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input, const QuantizedSegment &router,
                         const QuantizedSegment &sharedScalarGate, const metal::MetalBuffer &selectionBias,
                         const metal::MetalBuffer &scores,
                         const metal::MetalBuffer &selected, const metal::MetalBuffer &routingWeights, uint32_t rows,
-                        MoeShape shape, FloatPlan routerPlan);
+                        MoeShape shape, FloatPlan routerPlan, const metal::MetalBuffer &visualSelectionBias = {},
+                        const metal::MetalBuffer &visualMask = {});
   // Repacks job j's projection z, whose plane s is at byte sources[(3j + z) * params.source_planes + s] of
   // `staging`, into slot slots[j]. The host step before it writes sources, slots and grid.
+  // A streamed experts' load (MoeExpertStream::addLoad): the gate, up and
+  // down projections of up to `jobs` experts, job j's projection z staged in
+  // `staging` as native rows or as the planes its checkpoint stores, plane s
+  // from sources[(3j + z) * params.source_planes + s] (bytes) on
+  // (MoeExpertLoadParams), repacked into the planes of slot slots[j] of
+  // `chunks` as `params` lays them out (its floor_slots and chunk_slots the
+  // chunks'). The host step before it writes
+  // the sources, the slots and the grid (expertLoadGroups threadgroups, the
+  // jobs it staged, 3) into `grid`. Any slot may be written, so the dispatch
+  // reaches every chunk.
   static void addExpertLoad(metal::CommandGraph &graph, const metal::MetalBuffer &staging,
                             const ExpertChunks &chunks, const metal::MetalBuffer &slots,
                             const metal::MetalBuffer &sources, const MoeExpertLoadParams &params, uint32_t jobs,

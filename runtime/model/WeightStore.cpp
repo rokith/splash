@@ -173,8 +173,9 @@ ops::Projection projectionOf(ops::QuantizedSegment segment, uint32_t outputSize,
 ops::QuantizedSegment readQuantizedSegment(WeightFile &file, std::string_view label, uint32_t experts) {
     const GgufTensorDescriptor d = readGgufDescriptor(file, label);
     if (d.type == kOqhImageType) return readTrellis(file, d, experts, label);
-    // BF16 values as stored have no meta units; a repacked BF16 tensor has planes.
-    if (d.type == ggml::kF32 || (d.type == ggml::kBF16 && !d.metaGroups)) return readFloatRows(file, d, label);
+    // BF16 values as stored have no meta units; a repacked tensor has planes. F16 is native HND F16 here.
+    if (d.type == ggml::kF32 || ((d.type == ggml::kBF16 || d.type == ggml::kF16) && !d.metaGroups))
+        return readFloatRows(file, d, label);
     const uint32_t format = gguf_format_of(d.type);
     if (format == GGUF_FMT_COUNT)
         throw WeightStoreError("unsupported GGUF tensor type " + std::to_string(d.type));

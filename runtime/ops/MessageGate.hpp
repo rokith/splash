@@ -62,7 +62,9 @@ struct MessageGateBuffers final {
 };
 
 struct MessageGate final {
-  // A layer's q, k and v inputs.
+  // The most rows the fused gates take: a decode step's at the widest batch.
+  static constexpr uint32_t kFusedRows = SPLASH_MAXIMUM_STEP_ROWS;
+  // The most gates a call takes: a layer's q, k and v inputs'.
   static constexpr uint32_t kMaximumGates = MESSAGE_GATE_MAXIMUM_GATES;
   static constexpr uint32_t kTileRows = 16;
   // Sliced tiles, and more than kWideSplits splits, run only for up to kSlicedRows rows, which bounds their scratch.

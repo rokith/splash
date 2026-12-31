@@ -962,6 +962,10 @@ ROUTES = {
     ("POST", "/tokenize"): Route(FrontendHandler._post_tokenize),
     ("POST", "/apply-template"): Route(FrontendHandler._post_apply_template),
     ("POST", "/v1/judgments"): Route(dialects.scoring.post_judgments, inference=True),
+    # DeepSeek-V4.1's raw-token scoring: the prompt's last-position logits on given tokens.
+    ("POST", "/v1/splash/score"): Route(
+        dialects.scoring.post_raw_score, inference=True
+    ),
     ("POST", "/v1/systemone"): Route(
         dialects.scoring.post_systemone,
         dialects.scoring.ERRORS,

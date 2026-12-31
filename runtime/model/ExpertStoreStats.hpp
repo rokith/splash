@@ -20,7 +20,7 @@ struct ExpertStoreStats final {
   uint64_t chargedBytes = 0; // the cap without what is lent or on loan
   uint64_t capChunks = 0;
   uint64_t chunks = 0;
-  uint64_t arenaBytes = 0; // the live chunks of every size
+  uint64_t arenaBytes = 0; // the live chunks'
   uint64_t stagingBytes = 0;
   uint64_t slots = 0;    // the live chunks'
   uint64_t experts = 0;  // every block's routed experts
@@ -32,7 +32,9 @@ struct ExpertStoreStats final {
   uint64_t regrows = 0;
   // What growTowardCap() would take next.
   uint64_t growUnitBytes = 0;
-  // Every chunk above the floors, in the order releaseAboveFloor() gives them back.
+  // Every chunk above the floor, in the order releaseAboveFloor() gives them back (the first is
+  // releaseUnitBytes).
+
   std::vector<uint64_t> releaseUnits;
   // uses[0] counts prompts' loads and, in readBytes alone, idle reads; uses[1] decode steps'. `read` counts the routed
   // experts not resident, `prefetched` those of them read ahead, `readAhead` all experts read ahead.

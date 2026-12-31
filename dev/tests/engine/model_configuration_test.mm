@@ -18,6 +18,8 @@
 #include "TestFiles.hpp"
 #include "TestModel.hpp"
 #include "model/GgufPreparation.hpp"
+
+#include "model/DSpark.hpp"
 #include "model/ModelDescriptor.hpp"
 #include "model/RopeScaling.hpp"
 #include "model/WeightStore.hpp"
@@ -564,6 +566,7 @@ void testQuantization(const std::filesystem::path &fixtures) {
            // MLX's own object, not the copy of it mlx-lm writes as a
            // quantization_config, which names no method.
            {dense, R"("quantization": {)", R"("unused": {)", "quantization_config quant_method must be a string"},
+
            {dense, R"("bits": 4)", R"("bits": 7)",
             "quantization is affine 7-bit in groups of 64; MLX weights load as affine 2, 3, 4, 5, 6 or 8 bits in "
             "groups of 32, 64 or 128, or as mxfp4, mxfp8 or nvfp4"},
@@ -1894,6 +1897,30 @@ void testInkling2(const std::filesystem::path &fixtures) {
           "vision config text_hidden_size mismatch", "a tower projecting into another width was accepted");
 }
 
+// DeepSeek-V4.1-Flash's DSpark as the runtime sizes it (dsparkDraftLayout):
+// its own layers and block, its target's widths and vocabulary, its latent as
+// one KV head and the target layers it reads, none of a DFlash2 draft's
+// sizes.
+void testDSpark() {
+  model::DSparkLayout dspark;
+  dspark.layers.layers = 3;
+  dspark.blockSize = 5;
+  dspark.noiseToken = 128799;
+  dspark.markovRank = 256;
+  dspark.targetLayerValues = {37, 38, 39};
+  dspark.targetLayerCount = 3;
+  const model::DFlashDraftLayout layout = model::dsparkDraftLayout(dspark);
+  require(layout.dspark() && !layout.dflash() && layout.present() && layout.layers == 3 &&
+              layout.hiddenSize == 5120 && layout.vocabularySize == 129280 && layout.kvHeads == 1 &&
+              layout.attentionHeadDimension == 512 && layout.blockSize == 5 &&
+              std::ranges::equal(layout.targetLayerIds(), dspark.targetLayers()) &&
+              layout.targetHiddenSize() == 3 * 5120 && !layout.qkvSize && !layout.intermediateSize &&
+              !layout.selectorRank,
+          "DSpark's runtime layout was not its target's widths and its own block");
+  require(layout.stateLayout() == model::DraftStateLayout{3, 1, 512, 5120} && layout.stateLayout().valid(),
+          "DSpark's lane state was not three rings of one latent head and its context window");
+}
+
 // Muse Glimmer's config, nested in text_config: its release's config.json
 // and the config.json an installation of its GGUF holds (gguf-config.json,
 // which the installer derives from the GGUF's header: the sizes, its FFN's
@@ -2516,6 +2543,7 @@ void testLoraAdapter(const std::filesystem::path &fixtures) {
 int main(int argc, char **argv) {
   try {
     if (argc != 2) throw std::invalid_argument("usage: model-configuration FIXTURES");
+    testDSpark();
     testFamilies(argv[1]);
     testOqhConfig(argv[1]);
     testLoraAdapter(argv[1]);
@@ -2539,6 +2567,10 @@ int main(int argc, char **argv) {
                  "pruned experts, the installer's check, YaRN, every family's RoPE frequencies and angles to 1M, Flint, "
                  "Inkling-2-Mini, Muse Glimmer and its INT4 GGUF's blocks, Mistral 5 Nano's four forms, the next "
                  "layer's mix, loop adapters, draft heads PASS\n";
+
+    std::cout << "model configuration: DSpark, every family, sources, one rule per value, quantization, vision, "
+                 "pruned experts, the installer's check, YaRN, Flint, Inkling-2-Mini, the next layer's mix, loop "
+                 "adapters, draft heads PASS\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

@@ -1,4 +1,5 @@
 #include "ModelDescriptor.hpp"
+#include "DSpark.hpp"
 #include "GgufImage.hpp"
 #include "GgufTarget.hpp"
 #include "SafetensorsImage.hpp"
@@ -576,6 +577,96 @@ void validateTextConfig(NSDictionary *text, const NemoChonkLayout &target, Targe
         throw std::invalid_argument("text config index_topk_pattern shares an indexer, which is unsupported");
 }
 
+// Numbers the layout holds as floats, which a config states as the float's
+// value or, derived from a GGUF's float32 header (install/gguf.py), as that
+// value widened: each must round to the layout's float.
+void requireFloats(NSDictionary *object, std::string_view source, std::string_view where,
+                   std::initializer_list<std::pair<const char *, float>> fields) {
+  for (const auto &[key, expected] : fields) {
+    const std::string label = std::string(where) + " " + key;
+    NSNumber *number = requireNumber(object[@(key)], label);
+    if (static_cast<float>(number.doubleValue) != expected)
+      throw std::invalid_argument(label + " mismatch: " + std::string(source) + " " + number.description.UTF8String +
+                                  ", runtime " + @(expected).description.UTF8String);
+  }
+}
+
+// DeepSeek-V4.1's text configuration, as the installer derives it from its
+// GGUF's header (install/gguf.py deepseek41_text_config) and a config.json
+// states it: the sizes every family's holds (sizeDifference),
+// then its own as the layout's values make them: the low-rank query and
+// grouped output projections, its RoPE, YaRN and the compressed layers'
+// RoPE base, the router and the SwiGLU clamp, the window, the compression
+// ratio of each layer (past them its multi-token prediction layers', which
+// the target does not run), the KV and index sources, the indexer and its
+// candidate blocks, the hyper-connections, the Engram's layers and shape,
+// and the token that ends a turn.
+void validateTextConfig(NSDictionary *text, const DeepSeek41Layout &target, TargetSource source) {
+  const std::string_view name = sourceName(source);
+  if (const auto difference = sizeDifference(text, target, source)) throw unsupportedModel(difference->difference);
+  const DeepSeek41Dimensions &d = target.deepseek;
+  requireNumbers(text, name, "text config",
+                 {{"q_lora_rank", d.queryRank},
+                  {"o_lora_rank", d.outputRank},
+                  {"o_groups", d.outputGroups},
+                  {"qk_rope_head_dim", 2 * target.rotaryPairs},
+                  {"moe_intermediate_size", target.expertIntermediateSize},
+                  {"n_routed_experts", target.experts},
+                  {"n_shared_experts", target.sharedExpertSlices},
+                  {"num_experts_per_tok", target.expertsPerToken},
+                  {"sliding_window", target.slidingWindow},
+                  {"index_n_heads", d.indexerHeads},
+                  {"index_head_dim", d.indexerHeadDimension},
+                  {"index_topk", d.indexerTopGroups},
+                  {"candidate_source_layer_id", d.candidateLayer},
+                  {"candidate_topk_blocks", d.candidateTopBlocks},
+                  {"candidate_block_size", d.candidateBlockGroups},
+                  {"hc_mult", MHC_STREAMS},
+                  {"hc_sinkhorn_iters", d.sinkhornIterations},
+                  {"engram_max_ngram_size", d.engramNgram},
+                  {"engram_n_heads", d.engramHeads},
+                  {"engram_head_dim", d.engramHeadDimension},
+                  {"engram_pad_token_id", d.engramPadToken}});
+  requireFloats(text, name, "text config",
+                {{"routed_scaling_factor", d.routeScale},
+                 {"swiglu_limit", d.swigluLimit},
+                 {"rms_norm_eps", d.normEpsilon},
+                 {"rope_theta", target.rotaryTheta},
+                 {"compress_rope_theta", d.compressRopeTheta},
+                 {"hc_eps", d.hcEpsilon}});
+  requireEqual(requireString(text, @"scoring_func", "text config scoring_func"), "sqrtsoftplus", name,
+               "text config scoring_func");
+  requireBooleans(text, "text config", {{"norm_topk_prob", true}});
+  NSDictionary *rope = requireObject(text, @"rope_scaling", "text config rope_scaling");
+  requireEqual(requireString(rope, @"rope_type", "text config rope_scaling rope_type"), "yarn", name,
+               "text config rope_scaling rope_type");
+  requireFloats(rope, name, "text config rope_scaling",
+                {{"factor", d.yarnFactor}, {"beta_fast", d.yarnBetaFast}, {"beta_slow", d.yarnBetaSlow}});
+  requireNumbers(rope, name, "text config rope_scaling",
+                 {{"original_max_position_embeddings", d.yarnOriginalContextTokens}});
+  std::vector<uint32_t> ratios;
+  for (uint32_t layer = 0; layer < target.layers; ++layer)
+    ratios.push_back(!d.has(d.compressedLayers, layer) ? 0 : d.has(d.pairedLayers, layer) ? 2 : 1);
+  NSArray *stated = requireArray(text, @"compress_ratios", "text config compress_ratios");
+  if (stated.count < target.layers)
+    throw std::invalid_argument("text config compress_ratios holds fewer values than the target's layers");
+  requireWholes([stated subarrayWithRange:NSMakeRange(0, target.layers)], ratios, name,
+                "text config compress_ratios");
+  requireWholes(requireArray(text, @"kv_source_layer_ids", "text config kv_source_layer_ids"),
+                layersOf(d.compressorLayers, target.layers), name, "text config kv_source_layer_ids");
+  requireWholes(requireArray(text, @"index_source_layer_ids", "text config index_source_layer_ids"),
+                layersOf(d.indexerLayers, target.layers), name, "text config index_source_layer_ids");
+  requireWholes(requireArray(text, @"engram_layer_ids", "text config engram_layer_ids"),
+                layersOf(d.engramLayers, target.layers), name, "text config engram_layer_ids");
+  // The derived config states the token that ends a turn; the release's
+  // states it beside its text config.
+  if (text[@"eos_token_id"])
+    requireNumbers(text, name, "text config", {{"eos_token_id", target.stopTokens.tokens().front()}});
+}
+
+// The mask token a DFlash2 draft of a family whose drafts choose theirs
+// names (dflash_config.mask_token_id), which must be one of the target's
+// reserved tokens; readDraftLayout then holds the draft to it.
 uint32_t draftMaskToken(NSDictionary *draft, const QwenTargetDimensions &target) {
   NSDictionary *flash = requireObject(draft, @"dflash_config", "draft config dflash_config");
   const uint32_t token = requireWhole(flash[@"mask_token_id"], "draft config dflash_config mask_token_id");
@@ -606,6 +697,26 @@ uint32_t ggufRoutedExperts(NSDictionary *text, const QwenHybridLayout &target) {
                          std::to_string(fewest) + " to " + std::to_string(target.experts));
 }
 
+// The routed experts of a DeepSeek-V4.1 GGUF: its header's expert_count,
+// which the installer derives into the config's n_routed_experts, the
+// family's.
+uint32_t ggufRoutedExperts(NSDictionary *text, const DeepSeek41Layout &target) {
+  requireNumbers(text, "GGUF", "text config", {{"n_routed_experts", target.experts}});
+  return target.experts;
+}
+
+// An MLX target's quantization, the "quantization" object of its config.json:
+// the object and each module's own entry name a format the block kernels hold
+// (metal/abi/QuantFormat.h), as MLX loads it: an entry's mode is MLX's default,
+// affine, unless it names another. The object states its bits and group size; a
+// module's entry that omits either takes its mode's default, as MLX's
+// to_quantized does: affine 4 bits in groups of 64, mxfp4 4 bits and mxfp8 8
+// bits in groups of 32, nvfp4 4 bits in groups of 16. The images read each
+// module's format from its tensors, as MLX does (model/SafetensorsImage.hpp).
+// An entry that is not an object, false as MLX writes for a module it leaves
+// unquantized, names nothing to check: the images load such a projection as
+// Q8_0 (as stored under --weights original, gguf::float16Planes) and any
+// other module as they read it unquantized.
 // Omitted bits and group sizes take the mode's defaults, as MLX's to_quantized does. An entry that is not an
 // object marks a module MLX left unquantized.
 void requireMlxQuantization(NSDictionary *quantization) {
@@ -910,6 +1021,26 @@ void requireFractionalQ4Quantization(NSDictionary *quantization, std::vector<ggu
     throw std::invalid_argument("quantization_config format of fractional_q4 must be packed");
 }
 
+// 功能：校验 DeepSeek-V4.1 原生 FP8+MXFP4 检查点的 quantization_config 字段（32x32 UE8M0 FP8 稠密 + FP4 专家）。
+// 参数：quantization config.json 中的 quantization_config 字典。
+// 返回值：无；不匹配时抛出 std::invalid_argument。
+void requireDeepSeekFp8Quantization(NSDictionary *quantization, std::vector<gguf::IntegerScheme> &) {
+  requireEqual(requireString(quantization, @"scale_fmt", "quantization_config scale_fmt"), "ue8m0", "checkpoint",
+               "quantization_config scale_fmt");
+  requireEqual(requireString(quantization, @"expert_dtype", "quantization_config expert_dtype"), "fp4", "checkpoint",
+               "quantization_config expert_dtype");
+  NSArray *block = requireArray(quantization, @"weight_block_size", "quantization_config weight_block_size");
+  const std::array<uint32_t, 2> expectedBlock{32, 32};
+  requireWholes(block, expectedBlock, "checkpoint", "quantization_config weight_block_size");
+}
+
+// A fine-grained FP8 checkpoint states a DeepSeek expert type where its experts are MXFP4: the 32x32 blocks of
+// DeepSeek's FP8+MXFP4, rather than fine-grained FP8's 128x128.
+void requireFp8Quantization(NSDictionary *quantization, std::vector<gguf::IntegerScheme> &schemes) {
+  if (stated(quantization, @"expert_dtype")) return requireDeepSeekFp8Quantization(quantization, schemes);
+  return requireFineGrainedFp8Quantization(quantization, schemes);
+}
+
 struct QuantizationMethod final {
   std::string_view name;
   void (*check)(NSDictionary *, std::vector<gguf::IntegerScheme> &);
@@ -917,7 +1048,7 @@ struct QuantizationMethod final {
 constexpr QuantizationMethod kQuantizationMethods[]{
     {"modelopt", requireModelOptimizerQuantization},
     {"compressed-tensors", requireCompressedTensorsQuantization},
-    {"fp8", requireFineGrainedFp8Quantization},
+    {"fp8", requireFp8Quantization},
     {"gptq", requireGptqQuantization},
     {"awq", requireAwqQuantization},
     {"auto-round", requireAutoRoundQuantization},
@@ -1179,6 +1310,21 @@ void validatePixtralVisionConfig(NSDictionary *config, NSDictionary *vision, con
 
 void validateVisionConfig(NSDictionary *config, const ops::VisionLayout &layout, TargetSource source) {
   NSDictionary *vision = requireObject(config, @"vision_config", "vision config");
+  if (layout.tower == ops::VisionTower::DeepSeek41) {
+    if (vision[@"model_type"])
+      requireEqual(requireString(vision, @"model_type", "vision config model_type"), "deepseek_v41_vision",
+                   sourceName(source), "vision config model_type");
+    requireNumbers(vision, sourceName(source), "vision config",
+                   {{"num_hidden_layers", layout.depth},
+                    {"hidden_size", layout.hiddenSize},
+                    {"num_attention_heads", layout.heads},
+                    {"intermediate_size", layout.intermediateSize},
+                    {"patch_size", layout.patchSize},
+                    {"rope_theta", 10000.0},
+                    {"downsample_ratio", layout.spatialMerge},
+                    {"max_image_tokens", ops::kDeepSeek41MaxImageTokens}});
+    return;
+  }
   if (layout.tower == ops::VisionTower::Pixtral) {
     validatePixtralVisionConfig(config, vision, layout, source);
     return;
@@ -1294,13 +1440,22 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   else if (visionFormat == "safetensors") visionSource = VisionSource::Safetensors;
   else if (visionFormat == "gguf") visionSource = VisionSource::Gguf;
   else throw std::invalid_argument("unsupported vision source format: " + std::string(visionFormat));
+  // Without a draft config the descriptor has no draft: the installer's check
+  // before it chose one (inspectSourceConfiguration), or a model installed
+  // without one.
   DFlashDraftLayout dflashLayout;
   std::vector<gguf::IntegerScheme> schemes;
   std::visit([&](auto &layout) {
+    if (targetSource == TargetSource::Safetensors && !layout.loadsSafetensors)
+      throw std::invalid_argument(std::string(layout.family) + " loads from a GGUF only");
     validateTextConfig(text, layout, targetSource);
     if (targetSource == TargetSource::Safetensors) requireQuantization(config, schemes);
     if (targetSource == TargetSource::Gguf && layout.ffnKind == QwenFfnKind::SparseMoe)
       layout.experts = ggufRoutedExperts(text, layout);
+    // DeepSeek-V4.1 has no DFlash2 draft: it decodes a token a cycle, or a
+    // block with its DSpark (inspectModelRoot).
+    if (draft && layout.deepseek.present())
+      throw std::invalid_argument(std::string(layout.family) + " decodes without a DFlash2 draft");
     if (draft && layout.draftChoosesMaskToken()) layout.maskToken = draftMaskToken(draft, layout);
     if (draft) dflashLayout = readDraftLayout(draft, layout);
   }, *target);
@@ -1325,11 +1480,15 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   return result;
 }
 
-std::optional<SparseKvShape> sparseKvShape(const QwenHybridLayout &layout) {
+// The attention of a target whose full-attention layers select blocks (a
+// block indexer): a verify row attends its top blocks, and a row whose
+// history holds no more than those attends it all, through its page table.
+// None for a target whose rows attend every token.
+template <class Layout> std::optional<SparseKvShape> sparseKvShape(const Layout &layout) {
   if (layout.kvLayout().reads != kv::Reads::SelectedBlocks) return std::nullopt;
   return SparseKvShape{.blockTokens = layout.indexerBlockTokens,
                        .selectedBlocks = layout.indexerTopBlocks,
-                       .verifyRows = ExecutionLimits::targetVerifyRows,
+                       .verifyRows = Layout::verifyRows,
                        .denseHistoryTokens = layout.indexerTokens()};
 }
 
@@ -1349,9 +1508,15 @@ ModelDescriptor makeModelDescriptor(std::string name, TargetLayout target,
   result.visionSource = visionSource;
   std::visit(
       [&](const auto &layout) {
-        result.capabilities = {layout.vocabularySize, layout.nativeContextTokens, sparseKvShape(layout),
-                               vision.patchSize, vision.videoPool, vision.rowBreaks};
-        result.targetKvLayout = layout.kvLayout();
+        result.capabilities = {layout.vocabularySize,
+                               layout.nativeContextTokens,
+                               sparseKvShape(layout),
+                               vision.patchSize,
+                               vision.videoPool,
+                               vision.rowBreaks,
+                               vision.tower == ops::VisionTower::DeepSeek41,
+                               std::remove_cvref_t<decltype(layout)>::verifyRows};
+        result.targetKvLayout = layout.kvLayout(deepSeek41PackedFp4KvEnabled());
         result.stateLayout = {layout.gdnStateLayout(), draft.stateLayout()};
       },
       target);
@@ -1365,12 +1530,21 @@ bool ModelDescriptor::valid() const noexcept {
       !capabilities.vocabularySize ||
       !capabilities.maximumContextTokens ||
       !targetKvLayout.valid() || !stateLayout.valid() ||
-      stateLayout.draft != draft.stateLayout() ||
-      vision.outputHiddenSize != draft.hiddenSize) {
+      stateLayout.draft != draft.stateLayout()) {
     return false;
   }
   return std::visit(
       [&](const auto &layout) {
+        // A draft reads the target's rows and shares its vocabulary head; a
+        // model without one decodes one token a cycle.
+        const bool draftFits =
+            !draft.present() ||
+            (layout.hiddenSize == draft.hiddenSize && draft.targetLayerCount &&
+             draft.targetLayerCount <= ExecutionLimits::maximumDraftTargetLayers &&
+             draft.targetLayers[draft.targetLayerCount - 1] < layout.draftReadableLayers() &&
+             // A family whose drafts choose the mask token holds its draft's.
+             (!layout.draftChoosesMaskToken() ||
+              (layout.maskToken >= layout.firstDraftMaskToken && layout.maskToken <= layout.lastDraftMaskToken)));
         return layout.vocabularySize == capabilities.vocabularySize &&
                layout.servedContextTokens(ropeScaling) ==
                    capabilities.maximumContextTokens &&
@@ -1382,12 +1556,9 @@ bool ModelDescriptor::valid() const noexcept {
                vision.tower == layout.visionTower && vision.outputHiddenSize == layout.hiddenSize &&
                capabilities.imagePatchPixels == vision.patchSize && capabilities.videoPool == vision.videoPool &&
                capabilities.imageRowBreaks == vision.rowBreaks &&
-               layout.hiddenSize == draft.hiddenSize &&
-               draft.targetLayerCount && draft.targetLayerCount <= ExecutionLimits::maximumDraftTargetLayers &&
-               draft.targetLayers[draft.targetLayerCount - 1] < layout.draftReadableLayers() &&
-               (!layout.draftChoosesMaskToken() ||
-                (layout.maskToken >= layout.firstDraftMaskToken && layout.maskToken <= layout.lastDraftMaskToken)) &&
-               layout.kvLayout() == targetKvLayout &&
+               capabilities.imageWholeGrid == (vision.tower == ops::VisionTower::DeepSeek41) &&
+               capabilities.verifyRows == std::remove_cvref_t<decltype(layout)>::verifyRows && draftFits &&
+               layout.kvLayout(deepSeek41PackedFp4KvEnabled()) == targetKvLayout &&
                layout.gdnStateLayout() == stateLayout.target;
       },
       target);
@@ -1412,6 +1583,27 @@ ModelDescriptor servedFor(ModelDescriptor model, uint32_t contextTokens) {
   return model;
 }
 
+namespace {
+
+// `described`, a DeepSeek-V4.1 described without a draft, with the DSpark
+// of the GGUF at `path`: its draft layout (dsparkDraftLayout), and its noise
+// token the target's mask token, which fills the rows of a block after its
+// anchor.
+ModelDescriptor withDSpark(ModelDescriptor described, const std::filesystem::path &path) {
+  auto *target = std::get_if<DeepSeek41Layout>(&described.target);
+  if (!target) throw std::invalid_argument(std::string(described.family()) + " has no DSpark draft");
+  DSparkLayout layout;
+  {
+    const OpenGguf file(std::vector<std::filesystem::path>{path});
+    layout = readDSparkLayout(file.file(), *target);
+  }
+  target->maskToken = layout.noiseToken;
+  ModelDescriptor result = makeModelDescriptor(std::move(described.name), *target, dsparkDraftLayout(layout),
+                                               described.vision, described.targetSource, described.visionSource);
+  return result;
+}
+
+} // namespace
 ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter) {
   @autoreleasepool {
     const auto *target = std::get_if<Qwen4ExpLayout>(&model.target);
@@ -1466,7 +1658,7 @@ std::vector<FamilyFacts> familyFacts() {
     facts.push_back({.family = layout.family,
                      .experts = layout.ffnKind == QwenFfnKind::SparseMoe,
                      .recurrentState = layout.gdnStateLayout().layers > 0,
-                     .streamedTable = layout.pleNgram > 0 || layout.streamsTokenTable,
+                     .streamedTable = layout.pleNgram > 0 || layout.streamsTokenTable || layout.deepseek.engramNgram > 0,
                      .sparseKv = sparseKvShape(layout).has_value(),
                      .denseFfn = layout.ffnKind == QwenFfnKind::Dense,
                      .contextTokens = layout.nativeContextTokens,
@@ -1595,10 +1787,15 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
     const std::string targetFormat = requireString(record, @"target_format", "target format");
     const std::string visionFormat = requireString(record, @"vision_format", "vision format");
     NSDictionary *config = readObject(root / "config.json", "upstream model config");
-    if (!std::filesystem::exists(root / "draft"))
-      throw std::invalid_argument("the model's root holds no draft/ for its DFlash2 draft");
-    NSDictionary *draft = readObject(root / "draft" / "config.json", "draft config");
+    // A model decodes with its draft, in draft/: a DFlash2 draft, or
+    // DeepSeek-V4.1's DSpark, its GGUF there; or, installed without one
+    // (--draft-model none), one token a cycle.
+    const std::optional<std::filesystem::path> dspark = findDSparkGguf(root / "draft");
+    NSDictionary *draft = std::filesystem::exists(root / "draft") && !dspark
+                              ? readObject(root / "draft" / "config.json", "draft config")
+                              : nil;
     ModelDescriptor result = describeSourceModel(std::move(name), targetFormat, visionFormat, config, draft);
+    if (dspark) result = withDSpark(std::move(result), *dspark);
     result.sourceIdentity = std::move(sourceIdentity);
     if (!result.valid()) throw std::invalid_argument("incompatible target and draft model");
     if (std::filesystem::exists(root / "lora")) {

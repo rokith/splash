@@ -249,6 +249,7 @@ public:
             }
             break;
           }
+          case kv::Format::Fp4Packed: break;  // packed by DeepSeek-V4.1 layouts; no fixture case here
           case kv::Format::Q4: {
             std::array<float, q4::kWidth> keys, values;
             for (uint32_t d = 0; d < q4::kWidth; ++d) {

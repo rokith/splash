@@ -23,7 +23,9 @@ class StepCosts final {
 public:
   // The narrow lane cap, eight rows, and the wide one, a verify block.
   static constexpr uint32_t kNarrowCap = ops::kNarrowLaneRows;
-  static constexpr uint32_t kWideCap = SPLASH_TARGET_VERIFY_ROWS;
+  // 宽上限随家族与路数而定（ops::wideLaneCap(lanes)）；这是未设定家族时（含单元测试）的默认值，
+  // 带 GDN / relative attention 的家族之值（DeepSeek-V4.1 的宽 Copy Draft 用满 32）。
+  static constexpr uint32_t kWideCap = SPLASH_QWEN_VERIFY_ROWS;
   static constexpr uint32_t kReplays = 3;
   // How far a recalled table may lie above a step timed now before the start measures anew.
   static constexpr double kStale = 0.2;
@@ -52,10 +54,19 @@ public:
   [[nodiscard]] std::vector<ops::StepRows> steps(uint32_t lanes) const;
   // The steps of the level check: the largest one, kReplays times.
   [[nodiscard]] std::vector<ops::StepRows> levelSteps(uint32_t lanes) const;
+  // A lane's KV blocks of a measurement of `steps` (Runtime::measureDecodeSteps) or of a level check's: its prompt's
+  // token, its steps' rows and one more block of room (SPLASH_TARGET_KV_BLOCK_TOKENS a block).
   static uint32_t laneBlocks(std::span<const ops::StepRows> steps);
   // Throws where a measured width's lanes, laid from block `firstBlock`, run past `runwayBlocks` blocks.
   void requireRunway(uint32_t firstBlock, uint32_t runwayBlocks) const;
-  // `replays[r][s]`: the wall milliseconds of replay r of step s (steps).
+  // The KV pages of a lane of a measurement of `points` points, or of a level check's kReplays steps: its prompt's
+  // token, a verify block a point and one more. `laneCap`: the most rows a lane's step advances (ops::wideLaneCap).
+  static uint32_t lanePages(size_t points, uint32_t laneCap);
+  // Throws where the measurement of a lane count up to `lanes`, its lanes laid from page `first`, runs past the
+  // `runway` pages it is measured on.
+  void requireRunway(uint32_t first, uint32_t runway, uint32_t lanes) const;
+  // A lane count's points' costs from its steps' replays: `replays[r][p]` the wall milliseconds of replay r of
+  // point p's step.
   void measure(uint32_t lanes, std::span<const std::vector<double>> replays);
   // The table's cost of the largest step over the median of `replays`, that step's wall milliseconds now.
   [[nodiscard]] double level(uint32_t lanes, std::span<const double> replays) const;
@@ -110,7 +121,10 @@ private:
     double perLane = 0.0;
   };
   [[nodiscard]] std::optional<Basis> priced(uint32_t lanes) const;
-  [[nodiscard]] uint32_t stepRows(uint32_t lanes) const { return std::min(lanes * kWideCap, mostRows_); }
+  // The most rows a step of `lanes` runs: its lanes at the family's wide cap (ops::wideLaneCap), up to mostRows_.
+  [[nodiscard]] uint32_t stepRows(uint32_t lanes) const {
+    return std::min(lanes * ops::wideLaneCap(lanes), mostRows_);
+  }
 
   std::vector<Table> tables_;
   uint32_t mostRows_ = 0;

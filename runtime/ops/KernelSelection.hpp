@@ -23,6 +23,11 @@ struct UnitFormats final {
   bool keepDecodeMatrix = false;
   // Only over a rotated input does one int8 scale per rotation block hold each row's values evenly.
   [[nodiscard]] bool decodeInt8Takes() const noexcept { return rotated && segments.decodeInt8Takes; }
+  // The int8 prefill tile takes every quantized segment, of which there is
+  // one at least (quant_prefill_int8_format).
+  bool prefillInt8Takes = false;
+  // 是否包含 Q8_0 量化段（用于 Apple10+ Ultra 预填充回切 BF16 prefill128）。
+  bool hasQ80 = false;
   bool operator==(const UnitFormats &) const = default;
 };
 [[nodiscard]] UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept;
@@ -98,6 +103,17 @@ struct Int8PrefillThreadgroup final {
 // moeInt8Routes where every block's passes all take int8 rows, where only some do, and of ungated blocks.
 inline constexpr uint32_t kInt8PassRoutesPerExpert = 6, kInt8GateUpRoutesPerExpert = 24,
                           kInt8UngatedRoutesPerExpert = 2;
+// Whether the int8 expert passes take the blocks of `shape`: a routing they
+// compile (one or two shared slices, SiLU's activation), and each
+// projection's routed and shared experts, in every block, in one format they
+// take (quant_moe_int8_format): what the weights' files say, before and after
+// they load. Whether the experts stream is the start's choice
+// (RuntimeGeometry::from takes it); MoeShape::int8Experts is both.
+[[nodiscard]] bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *const> blocks) noexcept;
+// 功能：判断模型 MoE 块是否满足单共享切片 MXFP4 / MXFP4+Q8_0 融合 BM=64 INT8 宽瓦片条件。
+[[nodiscard]] bool moeInt8WideTile(const MoeShape &shape, std::span<const BlockMoeWeights *const> blocks) noexcept;
+// The routes an expert takes on average from which a chunk's experts run the
+// int8 passes (selectMoe).
 [[nodiscard]] MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Activations,
                                   StepKind step, const MoeShape &shape, uint32_t routerFormat,
                                   uint32_t rows) noexcept;

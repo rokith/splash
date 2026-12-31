@@ -340,9 +340,9 @@ void testRefusals() {
             "the engine read a command line it must refuse");
   };
   refuses({"auto", "auto", "--kv-format", "fp16"},
-          "--kv-format requires int8, bf16, nvfp4 or q4_gs32_zpf16");
+          "--kv-format requires int8, bf16, nvfp4, q4_gs32_zpf16 or fp4");
   // An option's missing value fails its check.
-  refuses({"auto", "auto", "--kv-format"}, "--kv-format requires int8, bf16, nvfp4 or q4_gs32_zpf16");
+  refuses({"auto", "auto", "--kv-format"}, "--kv-format requires int8, bf16, nvfp4, q4_gs32_zpf16 or fp4");
   refuses({"auto", "auto", "--state-format", "fp16"},
           "--state-format requires fp32 or bf16");
   refuses({"auto", "auto", "--state-format"}, "--state-format requires fp32 or bf16");
@@ -464,9 +464,10 @@ void testRefusals() {
                  "serve-native requires MODEL_DIRECTORY, MAX_CONTEXT and MAX_MEMORY_BYTES");
   commandRefused({"serve-native", (model.path() / "missing").string(), "auto", "auto"},
                  "MODEL_DIRECTORY must name an existing directory");
+  // A model installed without a draft holds target/ alone.
   const test::TemporaryDirectory empty("splash-native-arguments-empty");
   commandRefused({"serve-native", empty.path().string(), "auto", "auto"},
-                 "MODEL_DIRECTORY must hold the model's target/ and draft/ directories");
+                 "MODEL_DIRECTORY must hold the model's target/ directory");
 }
 
 } // namespace

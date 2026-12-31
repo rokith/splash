@@ -1358,6 +1358,7 @@ QsaTreeResult qsaTreeStep(MetalBackend &backend, std::span<const QsaTreeLane> la
     result.rows += static_cast<uint32_t>(lane.tree.size());
     most = std::max(most, static_cast<uint32_t>(lane.tree.size()));
   }
+  const uint32_t laneCap = most <= 8 ? 8u : 16u;
   const uint32_t rows = result.rows, stride = words * 32;
   std::vector<float> query, key;
   std::vector<ops::TreeRow> tree;
@@ -1371,7 +1372,8 @@ QsaTreeResult qsaTreeStep(MetalBackend &backend, std::span<const QsaTreeLane> la
     tree.insert(tree.end(), lane.tree.begin(), lane.tree.end());
     for (const ops::TreeRow &row : lane.tree) ropePositions.insert(ropePositions.end(), 3, lane.anchor + row.depth);
     // The blocks a verify block's most rows complete from the anchor on, as Qwen4Steps writes them.
-    const std::vector<BlockIndexerBlock> laneBlocks = qsaRecords(lane.anchor, SPLASH_TARGET_VERIFY_ROWS);
+    // 每个 lan 的记录预算只按它的行（laneCap，8 或 16）算，因为 kLaneRecords = 4 块。
+    const std::vector<BlockIndexerBlock> laneBlocks = qsaRecords(lane.anchor, laneCap);
     std::ranges::copy(laneBlocks, records.begin() + uint64_t{l} * kLaneRecords);
     counts.push_back(static_cast<uint32_t>(laneBlocks.size()));
     anchors.push_back(lane.anchor);
@@ -1388,7 +1390,6 @@ QsaTreeResult qsaTreeStep(MetalBackend &backend, std::span<const QsaTreeLane> la
   result.scores = upload(backend, std::vector<uint32_t>(uint64_t{rows} * stride, kQsaPoison));
   result.mask = upload(backend, std::vector<uint32_t>(uint64_t{rows} * words, kQsaPoison));
   result.rowMasks = upload(backend, std::vector<uint32_t>(rows, kQsaPoison));
-  const uint32_t laneCap = most <= 8 ? 8u : 16u;
   const ops::IndexerTreeRows treeRowsOf{
       laneRows, treeRows, rows, laneCap, anchors, {ops::laneTable({tables}), 0}, top, words};
   const ops::LaneTable stateTable = ops::laneTable({states});
@@ -2169,7 +2170,7 @@ void pleHashPackedLanes(MetalBackend &backend) {
 
 // A target's QSA scratch takes rows to the end of the window it serves, at the default and the most lanes.
 void qsaScratchCoversWindow(MetalBackend &backend) {
-  constexpr uint32_t kChunk = 2048, kVerify = 8, kBlock = SPLASH_TARGET_VERIFY_ROWS;
+  constexpr uint32_t kChunk = 2048, kVerify = 8, kBlock = SPLASH_QWEN_VERIFY_ROWS;
   const model::Qwen4ExpWeights weights;
   const std::array<uint32_t, 1> captured{47}, qwen4Captured{35};
   for (const uint32_t runtimeLanes : {SPLASH_DEFAULT_LANES, SPLASH_MAXIMUM_BATCH_WIDTH}) {

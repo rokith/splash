@@ -255,6 +255,9 @@ void BlockIndexer::addTreeSelect(metal::CommandGraph &graph, metal::MetalBuffer 
                                  metal::MetalBuffer scores, metal::MetalBuffer mask, metal::MetalBuffer rowMasks,
                                  const IndexerTreeRows &rows, metal::MetalBuffer selectScratch) {
   const BlockIndexerTreeParams params = treeParams(rows);
+  // 树评分的线程组瓦片按 16 行编（Qwen4 家族的验证块）；更宽的一步要按 16 行切成多条路径，尚未实现。
+  if (rows.laneCap > SPLASH_QWEN_VERIFY_ROWS)
+    throw std::invalid_argument("the indexer scores at most a Qwen verify block's rows a lane");
   const auto [history, blocks] = treeHistory(rows);
   if (rows.scoreStride() <= blocks) throw std::invalid_argument("indexer scores narrower than the rows' history");
   requireBytes(queries, uint64_t{rows.rows} * BLOCK_INDEXER_HEADS * BLOCK_INDEXER_DIMENSION * sizeof(uint16_t),

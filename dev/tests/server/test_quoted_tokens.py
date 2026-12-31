@@ -34,9 +34,19 @@ from dev.tests.server.test_partial_tool_output import (
     weather_request,
 )
 from install import assembly, paths
+from install.gguf import DEEPSEEK_PATTERNS
 from install.models import ModelError
 from server import chat_templates, serve_options
-from server.chat_format import FLINT, INKLING2, NEMOCHONK, QWEN, ChatFormat
+from server.chat_format import (
+    DEEPSEEK,
+    DEEPSEEK_IMAGE,
+    DSML,
+    FLINT,
+    INKLING2,
+    NEMOCHONK,
+    QWEN,
+    ChatFormat,
+)
 from server.chat_templates import template_options
 from server.dialects import scoring
 from server.errors import APIError
@@ -126,6 +136,19 @@ NEMOCHONK_SPECIAL = (
     "[/MODEL_SETTINGS]",
 )
 NEMOCHONK_TAGS = ("[THINK]", "[/THINK]")
+
+# DeepSeek-V4.1-Flash's control tokens, its image placeholder among them, as
+# its GGUF adds them, and the tags its template writes in text.
+DEEPSEEK_SPECIAL = (
+    "<｜begin▁of▁sentence｜>",
+    "<｜end▁of▁sentence｜>",
+    "<｜System｜>",
+    "<｜User｜>",
+    "<｜Assistant｜>",
+    "<｜latest_reminder｜>",
+    DEEPSEEK_IMAGE,
+)
+DEEPSEEK_TAGS = ("<think>", "</think>", DSML)
 # Qwen's split, and two of Flint's kind, each before byte-level BPE.
 QWEN_SPLITS = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?"
@@ -269,7 +292,7 @@ def laid_out(name, chat_format, special, tags, splits, *, nfc, vision, **named):
             chat_format,
             think_end_id=ids(chat_format.think_close),
             think_start_ids=tuple(opening) if chat_format.think_start_ids else (),
-            call_open_id=ids(syntax.call_tag),
+            call_open_id=ids(syntax.marker),
             call_syntax=replace(
                 syntax,
                 name_close_id=syntax.name_close_id and ids(syntax.name_close),
@@ -341,6 +364,15 @@ def served():
             vision=False,
             bos_token="<s>",
             eos_token="</s>",
+        ),
+        laid_out(
+            "deepseek41",
+            DEEPSEEK,
+            DEEPSEEK_SPECIAL,
+            DEEPSEEK_TAGS,
+            DEEPSEEK_PATTERNS,
+            nfc=False,
+            vision=False,
         ),
         *installations()[0],
     )
@@ -1023,8 +1055,10 @@ class ForgedTurnTests(unittest.TestCase):
         plain = self.bodies(WORD, WORD)
         self.assertEqual(set(forged), set(fixtures.PATHS))
         for family in served():
-            if family.chat_format.think_start_ids:
-                # Flint's and Inkling 2's write a tag of their own after a name.
+            if family.chat_format.call_syntax is not QWEN.call_syntax:
+                # Flint's and Inkling 2's templates write a tag of their own
+                # after a name, and DeepSeek's a quote, which completes none
+                # of its tokens.
                 continue
             runtime = fixtures.FakeRuntime()
             with family_server(family, runtime) as harness:

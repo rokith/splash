@@ -36,6 +36,9 @@ constexpr std::array draftShapes{
     DraftAttentionShape{2048, 512, 6144, 4096, 32, 8, 128}};
 constexpr MoeShape routedShape{2048, 256, 8, 512};
 constexpr uint32_t kStepRows = model::ExecutionLimits::stepRows(SPLASH_MAXIMUM_BATCH_WIDTH);
+
+// A decode step's most rows: the most lanes of a verify block's most.
+// A MoE target of F32 routers.
 constexpr uint32_t kRouterFormat = QuantizedSegment::kFloat32;
 constexpr std::array moeShapes{
     routedShape, MoeShape{768, 7, 3, 256}, MoeShape{256, 1, 1, 256}};
@@ -430,8 +433,13 @@ void workspaceBounds() {
               verify.statisticsBytes ==
                   uint64_t{8} * kv::kAttentionMaximumSplits * 24 * 2 * 4,
           "a decode lane's workspace does not cover the maximum split count");
-  // On the matrix tile the step's rows are read in place: the grouped input holds the router's scores alone.
-  const auto moe = plans.moeWorkspace(routedShape, kRouterFormat, 4 * SPLASH_TARGET_VERIFY_ROWS, StepKind::Decode);
+  // A four-lane decode step's, of up to 64 rows: from 33 rows its plans take 32-row
+  // tiles, 274 of them at 64 rows (16 full tiles' routes, a partial tile for
+  // each of 256 experts, and two of the shared expert's), whose grouped rows
+  // are the 576 routes' and, where the passes' matmuls read, the 31 rows a
+  // last tile's may read past its live rows. On the matrix tile the step's rows
+  // are read in place: the grouped input holds the router's scores alone.
+  const auto moe = plans.moeWorkspace(routedShape, kRouterFormat, 4 * SPLASH_QWEN_VERIFY_ROWS, StepKind::Decode);
   require(moe.groupedInputBytes == 64 * 256 * 4 && moe.expertOutputBytes == 576 * 2048 * 2 &&
               moe.expertIntermediateBytes == 607 * 512 * 2 && moe.groupedRoutesBytes == 576 * 4 &&
               moe.tileDescriptorsBytes == 274 * 12 && moe.tileCountBytes == 92 + 274 * 33 * 4 &&

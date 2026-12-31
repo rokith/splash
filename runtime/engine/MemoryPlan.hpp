@@ -65,12 +65,19 @@ struct StreamedSetting final {
   bool operator==(const StreamedSetting &) const = default;
 };
 
-// allBytes: loaded whole. minimumBytes: the smallest store that streams it. storeBytes: one that holds all of it.
+// A part of the weights that can stream from the SSD instead of loading: a
+// MoE target's routed experts (model::ExpertStore) or the table its GGUF
+// holds (model::SparseRowStore). allBytes is what it takes loaded whole, zero
+// for a model without it, and minimumBytes the smallest store that streams
+// it; one that only streams (DeepSeek-V4.1's Engram tables) is never off.
+// storeBytes: the store that holds all of it, which a plan's lending is
+// measured against.
 struct StreamedPart final {
   uint64_t allBytes = 0;
   uint64_t minimumBytes = 0;
   StreamedSetting setting;
   uint64_t storeBytes = allBytes;
+  bool streamsOnly = false;
 };
 
 // What a model takes, as its files give it before it loads or as it loaded.
@@ -132,6 +139,9 @@ struct ModelMemoryProfile final {
   // The most pages one lane's prefill command writes; zero for a chunk's.
   uint32_t commandPages = 0;
   uint32_t requestedContextTokens = 0;
+  // 每 lane 一轮最多验证的行数（ModelCapabilities::verifyRows）：KV 在上下文之后
+  // 为一个解码周期留出 verifyRows - 1 个推测行（ABI 上限为 SPLASH_SPECULATIVE_SCRATCH_TOKENS）。
+  uint32_t verifyRows = model::ExecutionLimits::targetVerifyRows;
 
   [[nodiscard]] std::optional<std::string> validationError() const;
   [[nodiscard]] uint64_t fixedRuntimeBytes() const;

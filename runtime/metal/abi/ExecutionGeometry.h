@@ -4,15 +4,37 @@
 // A draft's block beside other lanes, and the longest of a lane alone (ops::ExecutionPlans::draftBlockRows).
 #define SPLASH_DRAFT_QUERY_ROWS 8u
 #define SPLASH_DRAFT_LONG_QUERY_ROWS 16u
-#define SPLASH_DRAFT_PROPOSAL_TOKENS 7u
 #define SPLASH_DRAFT_MOST_PROPOSAL_TOKENS (SPLASH_DRAFT_LONG_QUERY_ROWS - 1u)
-// The most rows of a lane's verify block: its anchor and the chain or tree proposed after it.
-#define SPLASH_TARGET_VERIFY_ROWS 16u
-// Rows held by the narrow GDN decode kernels (kernels/decode/gdn.metal, those without _r16).
+#define SPLASH_DRAFT_PROPOSAL_TOKENS 7u
+// The most rows of a lane's verify block: its anchor's and the rows proposed
+// after it, a chain or a tree of them (metal/abi/VerifyTree.h), which may
+// hold more rows than the draft's block: alternatives beside the draft's
+// proposals, and chains deeper than them. Every target kernel of a verify
+// takes blocks of 1 to this many rows a lane: a decode cycle's bounds follow
+// it, the KV a lane's block writes past the context
+// (SPLASH_SPECULATIVE_SCRATCH_TOKENS), the KV the engine holds for a lane's
+// cycle and the decode arena's rows. Sixteen: a replay of 17,432 served
+// cycles estimated trees of up to 16 rows a lane, the draft's proposals with
+// lookup branches, to decode 28% faster than the draft's eight rows on
+// Qwen3.8-27B. 32 为 ABI 上限与 lane 自有缓冲的步长（HNRow ds41-1.7.7：DeepSeek-V4.1
+// 的宽 Copy Draft 用满 32 行）；各家族实际每 lane 行数见 QwenHybridLayout::verifyRows，
+// 引擎预留、协议上限与解码步行数随之。
+#define SPLASH_TARGET_VERIFY_ROWS 32u
+// 带 GDN 或 relative attention 的家族（Qwen/Flint/Inkling）的 verify 块上限（HNRow ds41-1.7.7）：
+// 其宽 kernel（gdn.metal 的 _r16、relative attention 的 _r16）按 16 行编排 threadgroup 内存，
+// GDN 的 tape（abi/GDN.h）也按 16 行分配。运行期 lane 宽上限见 ops::wideLaneCap。
+#define SPLASH_QWEN_VERIFY_ROWS 16u
+// The rows of a lane's verify block and of its pending path that the narrow
+// GDN decode kernels hold (kernels/decode/gdn.metal, those without _r16, which
+// hold SPLASH_QWEN_VERIFY_ROWS): a draft's block, a chain or a tree. A step
+// takes them when none of its lanes may hold more rows (ops::verifyLaneCap)
+// and none of its pending paths holds more (ops::GDN::addDecode).
 #define SPLASH_GDN_NARROW_ROWS 8u
 // Four times the targets' native window, the most YaRN serves.
 #define SPLASH_MAXIMUM_CONTEXT_TOKENS 1048576u
-// The KV slots past the context that a block at its last position writes.
+// The KV slots past the context a decode cycle writes: a lane's block at the
+// context's last position stores its rows from there, at most 31 past it
+// (a family's verifyRows - 1: 15 for Qwen, 31 for DeepSeek-V4.1).
 #define SPLASH_SPECULATIVE_SCRATCH_TOKENS                                  \
   (SPLASH_TARGET_VERIFY_ROWS - 1u)
 #define SPLASH_MAXIMUM_PHYSICAL_KV_TOKENS                                  \

@@ -11,6 +11,7 @@ kernel void draft_ahead(device const uint *retained [[buffer(0)]],
                         constant DraftAheadParams &params [[buffer(6)]],
                         uint thread_index [[thread_position_in_grid]]) {
   constexpr uint VerifyRows = SPLASH_TARGET_VERIFY_ROWS;
+  if (thread_index >= params.lanes * VerifyRows) return;  // 一个线程组至多 1024 线程，尾组多出的线程早退
   const uint lane = thread_index / VerifyRows, row = thread_index % VerifyRows;
   if (thread_index == 0) {
     attention->value_stride = params.value_stride;

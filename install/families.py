@@ -16,6 +16,7 @@ if __name__ == "__main__" and not __package__:
 
 from server import serve_options
 from server.chat_format import (
+    DEEPSEEK,
     FLINT,
     INKLING2,
     MUSE_GLIMMER,
@@ -24,6 +25,7 @@ from server.chat_format import (
     ChatFormat,
 )
 from server.images import (
+    DEEPSEEK41_IMAGES,
     INKLING_IMAGES,
     MUSE_IMAGES,
     PIXTRAL_IMAGES,
@@ -63,6 +65,9 @@ INKLING2_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
 MUSE_GLIMMER_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=64)
 # What Mistral 5 Nano's GGUF releases state (general.sampling.temp, top_p, top_k, min_p).
 NEMOCHONK_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005)
+# What DeepSeek publishes with its models: temperature 1.0, top_p 1.0, and no
+# top_k (DeepSeek-V4.1-Flash's release).
+DEEPSEEK_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
 
 
 @dataclass(frozen=True)
@@ -112,8 +117,13 @@ QWEN4_TOKENIZER = TokenizerRelease(
 class ModelFamily:
     # As the engine names it.
     name: str
-    # Installations follow its default branch, as they follow the target's.
-    draft_repo: str
+    # The repository of the DFlash2 draft released for the family, as its
+    # release publishes it (config.json and BF16 safetensors). Installations
+    # follow its default branch, as they follow the target's. None while the
+    # family releases no DFlash2 draft: DeepSeek-V4.1-Flash's drafter is a
+    # DSpark GGUF (dspark), and an installation decodes without a draft unless
+    # --draft-model names one.
+    draft_repo: str | None
     # How the family's model reasons and calls tools, and the tokens it
     # shares with the engine (server/chat_format.py).
     chat_format: ChatFormat
@@ -140,6 +150,10 @@ class ModelFamily:
     # The release whose tokenizer serves an MLX target with only a tiktoken one; None
     # where a target must hold a tokenizer.json.
     tokenizer_release: TokenizerRelease | None = None
+    # Whether the family's drafts are DSpark GGUFs, the one dspark*.gguf file
+    # of a repository or a local file (DeepSeek-V4.1-Flash's own drafter),
+    # rather than DFlash2 checkpoints.
+    dspark: bool = False
 
 
 # One more with each release whose loaders read a new kind of tower of a family with
@@ -208,6 +222,19 @@ FAMILIES = (
         image_format=PIXTRAL_IMAGES,
         projector_type=gguf.PIXTRAL_PROJECTOR,
         text_fallback=True,
+    ),
+    # DeepSeek-V4.1-Flash：支持原生 FP8+MXFP4 safetensors 与视觉编码器（无视觉塔的纯文本 GGUF 自动退回纯文本）；
+    # 可通过 --draft-model 挂载 8 GB DSpark GGUF 草稿模型。
+    ModelFamily(
+        "DeepSeek-V4.1-Flash",
+        None,
+        DEEPSEEK,
+        DEEPSEEK_SAMPLING,
+        vision=True,
+        image_format=DEEPSEEK41_IMAGES,
+        projectors=("BF16", "F32", "F16"),
+        text_fallback=True,
+        dspark=True,
     ),
 )
 

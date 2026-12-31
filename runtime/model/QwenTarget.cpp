@@ -47,6 +47,8 @@ void QwenTargetGeometry::finish(std::span<const ops::BlockMoeWeights *const> moe
   // One workspace serves every layer, so a single trellis block decides for all.
   moeTrellisExperts =
       std::ranges::any_of(moeBlocks, [](const auto *block) { return block->gate.routed.isTrellis(); });
+  moeInt8Experts = ops::moeInt8Experts(moeBlockShape(), moeBlocks);
+  moeInt8WideTile = moeInt8Experts && ops::moeInt8WideTile(moeBlockShape(), moeBlocks);
   prefillProjections = decodeProjections;
   include(logits);
   for (const ops::QuantizedSegment &segment : logits.blocks().segments)

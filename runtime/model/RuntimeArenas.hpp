@@ -27,10 +27,16 @@
 namespace splash::model {
 
 inline constexpr uint32_t kLaneCount = ExecutionLimits::maximumBatchWidth;
-// The most rows of one decode lane. A step packs its lanes' rows, up to QwenTargetGeometry::stepRows in all.
-inline constexpr uint32_t kDecodeRows = ExecutionLimits::targetVerifyRows;
-// A lane's rows of a step no wider than a short draft block.
+// The rows of a share of a decode row tensor (decodeRowTensor): the fewest a
+// family's lane verifies (QwenHybridLayout::verifyRows). A decode step's
+// packed rows, its lanes' together, are at most QwenTargetGeometry::stepRows:
+// what the decode arena holds.
+inline constexpr uint32_t kDecodeRows = SPLASH_QWEN_VERIFY_ROWS;
+// The rows of a decode lane's draft block (its query rows), the first of a
+// verify block's positions.
 inline constexpr uint32_t kDraftRows = ExecutionLimits::draftQueryRows;
+// The proposal tokens of a lane's draft block, the selector's candidates.
+inline constexpr uint32_t kDraftProposalTokens = ExecutionLimits::draftProposalTokens;
 inline constexpr uint32_t kPrefillRows = ExecutionLimits::prefillTokenBudget;
 // The most chunks of kPrefillRows rows in one prefill command. A group reads a streamed layer once for all chunks,
 // but holds the carried tensors once per chunk, and new requests wait for the whole command.
@@ -63,10 +69,13 @@ struct RuntimeGeometry final {
                                             ops::FloatOutput streamElement = ops::FloatOutput::Float32,
                                             bool joinsExperts = false) {
     const DFlashDraftLayout &draft = model.draft.layout;
-    return from(model.descriptor, draft,
-                std::visit([&](const auto &weights) { return qwenTargetGeometry(weights, draft.targetLayerIds()); },
-                           model.target),
-                kvFormat, stateFormat, parts, lanes, shardedSelection, streamElement, joinsExperts);
+    QwenTargetGeometry target =
+        std::visit([&](const auto &weights) { return qwenTargetGeometry(weights, draft.targetLayerIds()); },
+                   model.target);
+    // DSpark's own lm_head is a decode projection of the target's.
+    if (model.dspark && model.dspark->lmHead) target.includeDecode(*model.dspark->lmHead);
+    return from(model.descriptor, draft, std::move(target), kvFormat, stateFormat, parts, lanes, shardedSelection,
+                streamElement, joinsExperts);
   }
   // The same, with the cached states in the form `states` holds them.
   [[nodiscard]] static RuntimeGeometry from(const LoadedModel &model, kv::Format kvFormat,
@@ -96,27 +105,43 @@ struct RuntimeGeometry final {
     target.lanes = lanes;
     target.shardedSelection = shardedSelection;
     target.hyperStreamElement = streamElement;
+    target.verifyRows = descriptor.capabilities.verifyRows;
     result.draft = draft;
     result.target = std::move(target);
-    result.target.kvLayout.format = kvFormat;
+    result.target.kvLayout = descriptor.kvLayout(kvFormat);
+    result.target.stateLayout = descriptor.stateLayout.target;
     result.target.stateLayout.format = stateFormat;
     result.target.ropeScaling = descriptor.ropeScaling;
     if (parts.kv) result.spilledKv = descriptor.capabilities.sparseKv;
     result.streamedExperts = parts.experts;
     result.streamedTable = parts.tableRowBytes != 0;
     const bool mixture = result.target.ffnKind == QwenFfnKind::SparseMoe;
+    // Streamed experts run the staged passes on the slots their load fills
+    // (MoE::addRouted), so a start that streams them takes no int8 passes:
+    // the plan from the files and the model as it loaded decide it alike.
+    if (parts.experts) {
+      result.target.moeInt8Experts = false;
+      result.target.moeInt8WideTile = false;
+    }
     if (parts.experts || parts.kv) {
       result.prefillChunks = kPrefillGroupChunks;
       result.target.commandRows = kPrefillGroupChunks * kPrefillRows;
       if (mixture && joinsExperts) result.target.expertRows = SPLASH_PREFILL_EXPERT_ROWS;
+    } else if (std::holds_alternative<DeepSeek41Layout>(descriptor.target)) {
+      // DeepSeek-V4.1 常驻专家模式启用 4 分块预填充组（8192 行），通过跨块合并 MoE 将 384 专家权重读取量降低 4 倍。
+      result.prefillChunks = kPrefillGroupChunks;
+      result.target.groupedMoePrefill = true;
     } else if (!mixture) {
       result.prefillChunks = 2;
     }
+    // A draft reads the target's rows and shares its vocabulary; a model
+    // without one captures none.
+    const bool draftFits = !result.draft.present() ||
+                           (result.target.hiddenSize == result.draft.hiddenSize &&
+                            result.target.vocabularySize == result.draft.vocabularySize);
     if (!result.target.valid() || !result.draft.stateLayout().valid() ||
         (parts.kv && !result.target.kvLayout.spillable()) ||
-        result.target.contextTokens() != descriptor.capabilities.maximumContextTokens ||
-        result.target.hiddenSize != result.draft.hiddenSize ||
-        result.target.vocabularySize != result.draft.vocabularySize ||
+        result.target.contextTokens() != descriptor.capabilities.maximumContextTokens || !draftFits ||
         result.target.capturedHiddenSize() != result.draft.targetHiddenSize()) {
       throw std::invalid_argument("invalid model runtime geometry");
     }
@@ -129,8 +154,11 @@ struct RuntimeGeometry final {
     return result;
   }
 
+  // The pairs of the RoPE tables of a DFlash2 draft's rows; DSpark rotates
+  // its latents itself (ops::LatentRotation), and a model without a draft
+  // has none.
   [[nodiscard]] uint32_t draftRotaryPairs() const noexcept {
-    return draft.attentionHeadDimension / 2;
+    return draft.dflash() ? draft.attentionHeadDimension / 2 : 0;
   }
   [[nodiscard]] uint32_t maskWords() const noexcept {
     return maskWordsPerToken(target.vocabularySize);
@@ -147,13 +175,28 @@ struct RuntimeGeometry final {
                             : 0,
           .minimumUnitRows = aneFfnRows ? aneFfnRows : 1u,
           .lanes = geometry.target.lanes,
+          .verifyRows = geometry.target.verifyRows,
           .indexPageLanes = geometry.spilledKv ? 1u : 0u,
-          .streamsWeights = geometry.streamedExperts,
+          .streamsWeights = geometry.streamedExperts || geometry.target.groupedMoePrefill,
           .attentionPairs = denseAttentionPairs(geometry.target.nativeContextTokens - kPrefillRows, kPrefillRows)};
 }
 
-// How far back the rows of an attention layer read; a sliding window counts the row's own key.
+// The attention layers of a target before its layer.
+[[nodiscard]] inline uint32_t attentionLayersBefore(const QwenTargetGeometry &target, uint32_t layer) noexcept {
+  uint32_t attention = 0;
+  for (uint32_t before = 0; before < layer; ++before)
+    attention += target.isFullAttentionLayer(before);
+  return attention;
+}
+
+// How far the rows of attention layer attention of target reach back: a
+// sliding layer's window, the row's own key included (the window's other
+// keys are kv::Layout::windowTokens); a block-sparse target's indexer
+// selection; DeepSeek-V4.1's window and its indexer's top groups, at any
+// depth; else every key.
 [[nodiscard]] inline AttentionReach attentionReach(const QwenTargetGeometry &target, uint32_t attention) noexcept {
+  if (target.deepseek.present())
+    return {.windowTokens = target.slidingWindow + target.deepseek.indexerTopGroups};
   if (const uint32_t window = target.attentionVariant(attention).windowTokens)
     return {.windowTokens = window + 1};
   if (target.kvLayout.reads != kv::Reads::EveryPage)
@@ -499,12 +542,13 @@ public:
   [[nodiscard]] metal::MetalBuffer buffer() const noexcept { return base_; }
   // Must run again whenever the arena's memory came back (StepScratch).
   void writeConstants(const RuntimeGeometry &geometry) const {
-    // A target without RoPE has no table; its draft always has one.
+    // A target without RoPE has no table of its pairs, and a model without a
+    // DFlash2 draft has no draft frequencies.
     auto *target = static_cast<float *>(
         get(PrefillTensor::TargetInverseFrequencies).contents());
     auto *draft = static_cast<float *>(
         get(PrefillTensor::DraftInverseFrequencies).contents());
-    if ((geometry.target.rotaryPairs && !target) || !draft)
+    if ((geometry.target.rotaryPairs && !target) || (geometry.draftRotaryPairs() && !draft))
       throw std::logic_error("RoPE frequencies are not CPU-visible");
     if (geometry.target.rotaryPairs)
       rotaryInverseFrequencies(geometry.target.rotaryTheta, geometry.target.rotaryPairs,
@@ -610,6 +654,11 @@ enum class DecodeTensor : uint32_t {
   Locations,
   // Indexed by state lane: a penalized request's penalty words.
   PenaltyState,
+  // DeepSeek-V4.1 (ds41)：每行在其 lane 树中的 verify 来源（Runtime.cpp 的选择器写入）。
+  VerifySources,
+  // Each row's drawn candidates and the next position's, which a step's selector reads.
+  DraftTreeDraws,
+  DraftTreeNext,
   Count,
 };
 
@@ -658,14 +707,21 @@ constexpr uint32_t decodeTensorCount =
     return false;
   }
 }
+// The lanes' shares a decode tensor holds for steps of up to lanes lanes: a
+// row tensor's storage rows (decodeStorageRows) in shares of kDecodeRows, and
+// each lane's of the others (a draft row tensor may hold the longest block's).
+[[nodiscard]] constexpr uint32_t decodeTensorLanes(DecodeTensor tensor, uint32_t lanes, uint32_t verifyRows) noexcept {
+  return decodeRowTensor(tensor) ? decodeStorageRows(lanes, verifyRows) / kDecodeRows : lanes;
+}
 // `draftLanes` is what the draft row tensors hold (draftArenaLanes), which may exceed `lanes`.
 [[nodiscard]] constexpr uint32_t decodeTensorArenaLanes(DecodeTensor tensor, uint32_t lanes,
                                                         uint32_t draftLanes) noexcept {
   return draftRowTensor(tensor) ? draftLanes : lanes;
 }
-// The shares of a slice of `lanes` lanes. A row tensor's are kDecodeRows rows each and belong to no lane.
-[[nodiscard]] constexpr uint32_t decodeTensorShares(DecodeTensor tensor, uint32_t lanes) noexcept {
-  return decodeRowTensor(tensor) ? ops::mostStorageRows(ExecutionLimits::stepRows(lanes)) / kDecodeRows : lanes;
+// The shares of a slice of lanes. A row tensor's are kDecodeRows rows each and belong to no lane;
+// they are the family's verify rows of each (decodeStorageRows).
+[[nodiscard]] constexpr uint32_t decodeTensorShares(DecodeTensor tensor, uint32_t lanes, uint32_t verifyRows) noexcept {
+  return decodeRowTensor(tensor) ? decodeStorageRows(lanes, verifyRows) / kDecodeRows : lanes;
 }
 // More than `lanes` where plans store whole tiles: padding rows read stale activations, and no row reads theirs.
 [[nodiscard]] uint32_t draftStepLanes(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators,
@@ -704,7 +760,7 @@ public:
     for (uint32_t index = 0; index < sizes.size(); ++index) {
       const auto tensor = static_cast<DecodeTensor>(index);
       const uint64_t stride = sizes[index];
-      const uint32_t shares = decodeTensorShares(tensor, lanes(tensor));
+      const uint32_t shares = decodeTensorShares(tensor, lanes(tensor), geometry_.target.verifyRows);
       offsets_[index] = cursor;
       sizes_[index] = stride;
       const auto view = [&](uint64_t offset, uint64_t bytes) {
@@ -714,7 +770,8 @@ public:
         for (uint32_t lane = 0; lane < shares; ++lane)
           laneViews_[index].push_back(view(cursor + uint64_t{lane} * stride, stride));
       for (uint32_t width = 1; width <= lanes(tensor); ++width)
-        slices_[index].push_back(view(cursor, uint64_t{decodeTensorShares(tensor, width)} * stride));
+        slices_[index].push_back(
+            view(cursor, uint64_t{decodeTensorShares(tensor, width, geometry_.target.verifyRows)} * stride));
       cursor += alignUp(checkedMultiply(stride, shares, "decode tensor"));
     }
     if (cursor != decodeArenaBaseBytes(geometry_, operators))
@@ -788,10 +845,12 @@ public:
     const metal::MetalBuffer whole = target_.get(tensor);
     return stepRows(whole, 0, whole ? whole.sizeBytes() / target_.shape().rows : 0, rows);
   }
+  // The rows of a target row tensor that a step of lanes rows may hold, the
+  // family's verify rows a lane, at most a step's (ExecutionLimits::stepRows).
   [[nodiscard]] metal::MetalBuffer lanesRows(TargetTensor tensor, uint32_t lanes) const {
     if (!lanes || lanes > geometry_.target.lanes)
       throw std::out_of_range("invalid decode batch width");
-    return rows(tensor, {0, ExecutionLimits::stepRows(lanes)});
+    return rows(tensor, {0, ExecutionLimits::stepRows(lanes, geometry_.target.verifyRows)});
   }
 
   [[nodiscard]] ops::LinearScratch linearScratch() const { return linearScratch_; }
@@ -802,10 +861,17 @@ public:
 
   static uint64_t gateScratchBytes(const RuntimeGeometry &geometry,
                                   const ops::ExecutionPlans &operators) {
-    // The target's dense FFN and the draft, which is always dense, use the one gate buffer in turn.
-    const uint64_t draft = operators.draftLinear().gateUpWorkspace(
-        {geometry.draft.intermediateSize, geometry.draft.hiddenSize},
-        operators.draftStepRows(geometry.draft.longestBlock, geometry.target.lanes));
+    // One private gate buffer is reused serially by the target dense FFN (when
+    // present), over a step's rows, and the always-dense DFlash draft, over
+    // its block's, when the model has one. Sparse target FFNs use their own
+    // route-major arena tensors, but must not remove the draft's scratch.
+    // DSpark's experts run on its own.
+    const uint64_t draft =
+        geometry.draft.dflash()
+            ? operators.draftLinear().gateUpWorkspace(
+                  {geometry.draft.intermediateSize, geometry.draft.hiddenSize},
+                  operators.draftStepRows(geometry.draft.longestBlock, geometry.target.lanes))
+            : 0;
     uint64_t target = 0;
     for (const auto &p : geometry.target.gateUpProjections)
       target = std::max(target, operators.decodeLinear().gateUpWorkspace(p, geometry.target.stepRows()));

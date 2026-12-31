@@ -32,7 +32,8 @@ namespace {
 using splash::test::require;
 
 // The draft each family's values are taken with: the one
-// dev/tests/fixtures/model-configs describes for it (TestDrafts.hpp).
+// dev/tests/fixtures/model-configs describes for it (TestDrafts.hpp), none for
+// a family that decodes without one.
 model::DFlashDraftLayout draftOf(std::string_view family) {
   if (family == model::Qwen3_8Layout{}.family)
     return test::qwen3_8Draft();
@@ -52,6 +53,9 @@ model::DFlashDraftLayout draftOf(std::string_view family) {
     return test::museGlimmerDraft();
   if (family == model::NemoChonkLayout{}.family)
     return test::nemoChonkDraft();
+
+  if (family == model::DeepSeek41Layout{}.family)
+    return {};
   throw std::logic_error(std::string(family) + " has no draft to take its values with");
 }
 
@@ -72,7 +76,7 @@ std::string familyValues() {
     if (target.draftChoosesMaskToken()) target.maskToken = target.firstDraftMaskToken;
     const model::ModelDescriptor model =
         model::makeModelDescriptor(std::string(family.family), target, draft,
-                                   ops::visionLayout(family.visionTower, draft.hiddenSize), model::TargetSource::Gguf,
+                                   ops::visionLayout(family.visionTower, target.hiddenSize), model::TargetSource::Gguf,
                                    model::VisionSource::None);
     require(model.valid(), std::string(family.family) + "'s descriptor is not valid");
     const kv::Layout &kv = model.targetKvLayout;
@@ -98,9 +102,15 @@ std::string familyValues() {
         formats.push_back(facts.format);
         continue;
       }
-      const std::string trained = facts.format == kv::Format::Q4 ? "Muse-Glimmer-1.5-30B" : "Qwen4-35B-A3B";
-      require(refusal == "--kv-format " + std::string(facts.name) + " is the KV format " + trained +
-                             " was trained with; " + std::string(family.family) + " takes " + kv::formatChoices(own.kvFormats),
+      // The merged format list adds Fp4Packed, which no family trains yet, so the
+      // refusal names a trained family only for the formats one was trained with.
+      std::string trained;
+      if (facts.format == kv::Format::Q4) trained = "Muse-Glimmer-1.5-30B";
+      else if (facts.format == kv::Format::Nvfp4) trained = "Qwen4-35B-A3B";
+      require(refusal == "--kv-format " + std::string(facts.name) +
+                             (trained.empty() ? " is no KV format Splash serves" :
+                                                " is the KV format " + trained + " was trained with") +
+                             "; " + std::string(family.family) + " takes " + kv::formatChoices(own.kvFormats),
               std::string(family.family) + "'s refusal of " + std::string(facts.name) + " is " + refusal.value_or("none"));
     }
     for (const kv::Format format : formats) {

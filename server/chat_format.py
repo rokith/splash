@@ -9,9 +9,16 @@ from pathlib import Path
 # The tags of Qwen's and Flint's templates, each one token of their tokenizers.
 THINK_START = "<think>"
 THINK_END = "</think>"
+# The tags Qwen's and Flint's templates open and close each call with, each one
+# token of their tokenizers.
 TOOL_CALL_OPEN = "<tool_call>"
 TOOL_CALL_CLOSE = "</tool_call>"
-# Least first.
+# The token DeepSeek's DSML opens each of its tags with, after their < or </.
+DSML = "｜DSML｜"
+# The placeholder DeepSeek's template writes for an image.
+DEEPSEEK_IMAGE = "<｜deepseek_image｜>"
+# The reasoning efforts a request, --reasoning-effort or
+# --default-reasoning-effort may name, least first.
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
@@ -45,7 +52,15 @@ _ATTRIBUTE_ESCAPES = (
 class ToolCallSyntax:
     """How a family's chat template lays out a tool call. "tags" arguments each have
     tags of their own; "json" arguments are one object that also names the function;
-    "object" arguments are one object, with which a call that nothing closes ends."""
+    "object" arguments are one object, with which a call that nothing closes ends.
+
+    A call opens with call_tag, name_open, the function's name and name_close, then
+    its arguments: of the "tags" kind each argument, then arguments_close; of the
+    "json" kind one object of the function's name and its arguments under the keys
+    the syntax states (json_name_key, json_arguments_key). A template that writes a
+    turn's calls in one block (DSML's) sets them between calls_open and calls_close,
+    each followed by call_end; grammars write calls that way (tool_schema.py), and
+    the projector reads them that way (output.py)."""
 
     name_open: str
     name_close: str
@@ -54,12 +69,17 @@ class ToolCallSyntax:
     value_open: str
     value_close: str
     arguments_close: str
-    # Whether each of its tags is a token of the family's tokenizer, which grammars then write.
+    # Whether each of its tags is a token of the family's tokenizer, as call_tag and
+    # call_close are where present, which grammars then write as that token; otherwise
+    # they write the tags as text.
     tags_are_tokens: bool
     # The token of name_close where grammars cannot name it by its text.
     name_close_id: int | None = None
     call_tag: str = TOOL_CALL_OPEN
     call_close: str = TOOL_CALL_CLOSE
+    # The token every call's opening holds, which text outside calls cannot spell:
+    # the format's call_open_id. Defaults to call_tag when unset.
+    marker: str = ""
     arguments: str = "tags"
     # The keys of a "json" call's object: its function's name's and its arguments'.
     json_name_key: str | None = None
@@ -78,6 +98,51 @@ class ToolCallSyntax:
     layout_space_optional: bool = False
     # Whether the template writes a namespace's function as NAMESPACE.NAME.
     namespaces: bool = False
+    # The key close before a value the template writes as JSON where it marks such
+    # values apart from text, as DSML's string="false" does; key_close is then the
+    # close before a text. None where it does not mark them.
+    json_key_close: str | None = None
+    # What the template writes as the arguments of a call that has none, where that
+    # is not nothing (DSML's empty line), which grammars let come before any call's
+    # arguments' close.
+    empty_arguments: str = ""
+    # The block a turn's calls stand in, where the template writes them in one
+    # (DSML's): its opening, which the calls follow one by one, its close, and what
+    # ends each call.
+    calls_open: str = ""
+    calls_close: str = ""
+    call_end: str = ""
+    # What sets a function's namespace apart from its name where the template reads
+    # one from the name, as DeepSeek's reads the text before a name's first "::"
+    # (refuses_name). None where it reads none.
+    namespace_separator: str | None = None
+
+    def __post_init__(self):
+        """marker defaults to call_tag. A call's name ends at a tag after it
+        (name_end). A "json" call names its function in a header before its object,
+        which name_close ends, and states its object's keys; a "tags" call states
+        none."""
+        if not self.marker:
+            object.__setattr__(self, "marker", self.call_tag)
+        if self.arguments not in ("tags", "json", "object"):
+            raise ValueError(
+                f"a call's arguments are tags, json or object: {self.arguments!r}"
+            )
+        if not (self.name_close or self.key_open):
+            raise ValueError("a call's name ends at a tag (name_close or key_open)")
+        keys = (self.json_name_key, self.json_arguments_key)
+        if self.arguments == "json" and not (self.name_close and all(keys)):
+            raise ValueError(
+                "a json call's header ends at name_close, and the call states "
+                "its object's keys (json_name_key, json_arguments_key)"
+            )
+        if self.arguments == "tags" and any(key is not None for key in keys):
+            raise ValueError("a tags call has no object keys")
+
+    @property
+    def call_tags(self):
+        """The tags around each call, or empty where none wrap the call."""
+        return (self.call_tag, self.call_close) if self.call_tag else ()
 
     @property
     def call_open(self):
@@ -123,6 +188,19 @@ class ToolCallSyntax:
         )
         return "{" + name_key + ":" + name + "," + arguments_key + ":"
 
+    def opening(self, name):
+        """The text a turn's first call opens with when it calls tool `name`,
+        up to its arguments."""
+        return self.calls_open + self.call_tag + self.function_opening(name)
+
+    def refuses_name(self, name):
+        """Whether the template refuses a function's `name`, which it writes
+        in the function's declaration and in each of its calls: where it
+        reads a namespace from the name, one that holds namespace_separator
+        more than once, since what follows the namespace must not hold it."""
+        separator = self.namespace_separator
+        return separator is not None and name.count(separator) > 1
+
     @cached_property
     def name_end(self):
         """The character a function's name ends at: the first of the tag that follows it."""
@@ -146,6 +224,25 @@ class ToolCallSyntax:
         if self.layout_space_optional and closes[0] != closes[1]:
             return closes
         return closes[:1]
+
+    @cached_property
+    def block_tags(self):
+        """The tags around a block of calls as text outside calls holds them: its
+        opening with the space the template sets before it, which frames the calls as
+        the space after them does, or without it, and its close."""
+        if not self.calls_open:
+            return ()
+        return (
+            self.calls_open.rstrip(),
+            self.calls_open.strip(),
+            self.calls_close.strip(),
+        )
+
+    @cached_property
+    def key_closes(self):
+        """Where a parameter's name ends: at its key close, before a text or, where
+        the template marks values written as JSON, before one."""
+        return tuple(close for close in (self.key_close, self.json_key_close) if close)
 
     @cached_property
     def value_ends(self):
@@ -232,6 +329,31 @@ MUSE_ATEM = ToolCallSyntax(
     namespaces=True,
 )
 
+# DeepSeek-V4.1's DSML: a turn's calls in one block after its text, an invoke
+# tag around each call, the name in its attribute, and a parameter tag around
+# each argument whose string attribute says whether the value is text or JSON.
+# Each tag opens with < or </ and DSML, one token; the rest is text. The
+# template reads a name's text before its first :: as a namespace.
+DEEPSEEK_DSML = ToolCallSyntax(
+    name_open=f'<{DSML} invoke name="',
+    name_close='">\n',
+    key_open=f'<{DSML} parameter name="',
+    key_close='" string="true">',
+    value_open="",
+    value_close=f"</{DSML} parameter>\n",
+    arguments_close=f"</{DSML} invoke>",
+    tags_are_tokens=False,
+    call_tag="",
+    call_close="",
+    marker=DSML,
+    json_key_close='" string="false">',
+    empty_arguments="\n",
+    calls_open=f"\n\n<{DSML} calls>\n",
+    calls_close=f"</{DSML} calls>",
+    call_end="\n",
+    namespace_separator="::",
+)
+
 
 @dataclass(frozen=True, kw_only=True)
 class ChatFormat:
@@ -242,8 +364,10 @@ class ChatFormat:
     think_open: str = THINK_START
     think_close: str = THINK_END
     think_end_id: int
-    # The tokens of think_open where the model opens its reasoning itself; none where
-    # the generation prompt opens it, or where think_open holds text between its tags.
+    # The tokens of think_open where the model opens its reasoning itself, as
+    # a template without a thinking switch leaves it to (Flint's); none where
+    # the generation prompt opens it, as Qwen's and DeepSeek's do by the
+    # request's reasoning effort.
     think_start_ids: tuple[int, ...]
     # The tokens of think_open where it is a header that names its recipient: the recipient is
     # the token before the last, and the last closes every header. None for other formats.
@@ -267,6 +391,8 @@ class ChatFormat:
     prompt_opens: str = ""
     # Whether a message closes only where another follows, as the stop token closes the last.
     stop_closes: bool = False
+    # The token of its call syntax's marker (call_syntax.marker), which each
+    # call's opening holds.
     call_open_id: int
     call_syntax: ToolCallSyntax
     # Whether clients keep only nine letters and digits of its calls' ids, which then begin
@@ -301,6 +427,13 @@ class ChatFormat:
     turn_follows: tuple[str, ...] = ()
     # The placeholder token for one image, widened to the image's tokens; None without images.
     image_pad: str | None
+    # The placeholder the template writes for an image where it refuses any message whose
+    # text holds it, as DeepSeek's does: a page or file an agent read that quotes it would
+    # fail every later request of the conversation. Startup requires the tokenizer to add
+    # it as a token (constraints.validate_tokenizer), so that the quoting of a request's
+    # text (tokenization.PromptTokenizer.quote) breaks it up there and the template never
+    # finds it in a message. None where the template refuses no such text.
+    refused_placeholder: str | None = None
     # The tokens the server sets around an image; empty where the template writes its own.
     image_open: str = ""
     image_close: str = ""
@@ -320,6 +453,11 @@ class ChatFormat:
         if self.template_file is None:
             return None
         return Path(__file__).with_name(self.template_file).read_text()
+
+    @property
+    def calls_end_reasoning(self) -> bool:
+        """Whether a call ends the reasoning: calls_in_reasoning, under the name it had."""
+        return self.calls_in_reasoning
 
     @property
     def call_mark(self):
@@ -363,12 +501,19 @@ class ChatFormat:
 
     @property
     def tags(self):
-        """The tags the server reads the model's output by. One that is a token of the tokenizer
-        counts only where the model wrote that token: text that spells it is text."""
+        """The tags the server reads its model's output by, each of which a
+        family's tokenizer may hold as one token: the reasoning's opening and
+        close, a call's marker/tag and close, a call's other tags where they
+        are tokens (call_syntax.tags_are_tokens) and the visible tags. Where
+        the tokenizer holds one as a token, the server takes it only where the
+        model wrote that token, and text that spells it is text
+        (backend.CallbackStreamer), as a request's text that spells one is
+        (tokenization.added_tokens)."""
         syntax = self.call_syntax
         tags = [
             self.think_open,
             self.think_close,
+            syntax.marker,
             syntax.call_tag,
             syntax.call_close,
             *self.visible_tags,
@@ -408,7 +553,9 @@ class ChatFormat:
         return self.think_start_ids or self.think_header_ids
 
 
-# The Qwen families'. The generation prompt opens the think block when the request thinks.
+# The Qwen families' (Qwen3_8.hpp, Qwen3_6Moe.hpp, Qwen4Exp.hpp):
+# <|endoftext|> and the turn end <|im_end|> as stop tokens, and a generation
+# prompt that opens the think block when the request thinks.
 QWEN = ChatFormat(
     stop_tokens=("<|endoftext|>", "<|im_end|>"),
     think_end_id=248069,
@@ -532,4 +679,23 @@ NEMOCHONK = ChatFormat(
     image_pad="[IMG]",
     image_close="[IMG_END]",
     image_break="[IMG_BREAK]",
+)
+
+# DeepSeek-V4.1-Flash's: the EOS <｜end▁of▁sentence｜> as the stop token, a
+# generation prompt that opens the think block when the request thinks and
+# closes it when it does not, calls in DSML, the assistant's role token before
+# each of its turns, and a template that refuses its image placeholder in a
+# message's text.
+DEEPSEEK = ChatFormat(
+    stop_tokens=("<｜end▁of▁sentence｜>",),
+    think_end_id=128822,
+    think_start_ids=(),
+    call_open_id=128825,
+    call_syntax=DEEPSEEK_DSML,
+    reasoning_switch=True,
+    calls_in_reasoning=False,
+    message_boundary="<｜Assistant｜>",
+    turn_openings=("<｜User｜>", "<｜Assistant｜>"),
+    image_pad=DEEPSEEK_IMAGE,
+    refused_placeholder=DEEPSEEK_IMAGE,
 )

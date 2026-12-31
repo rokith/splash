@@ -14,17 +14,27 @@
 // --dispatch-list FILE      the attributed dispatches in order (index, pipeline, GPU microseconds), Bn's to FILE.Bn
 // --census on               each pipeline's dispatches of --census-cycles N captured cycles as one command, back to
 //                           back; it writes the lanes' states again, so give it one width a run
-// --experts on              the mean distinct routed experts of a MoE visit
+// --experts on              the mean distinct routed experts of a MoE visit, by experts and rows
 // --step-log on             a line a cycle
+// --group-prefill on        each prefill command the production scheduler's rows (CommandLimits::commandRows)
+// --online-markov on        SPLASH_DS41_ONLINE_MARKOV for a streamed-expert target's online Markov routing
 // --verify-rows auto|all, --step-rows T, --lane-rows R    the rows of a step, by cost, in all, or a lane
 // --warmups on              a start's warmups first; --warmup-widths N measures up to N widths, as a start short of
 //                           memory does. With --serving-check on, any command that then creates a pipeline fails
+// --plain R, --block-plans on    feat/ds41-1.7.7's plain steps and draft block plans
+//                           (RuntimeInstrumentation::skipDraft / planBlocks); 1.9.3 has no such fields (port pending)
+// Its chat and counting requests are built in in the Qwen families' tokens and Flint's; --chat-tokens FILE gives
+// them in a model's own, as `python -m dev.benchmarks.chat_prompts decode-profile MODEL_ROOT FILE` renders them
+// with its tokenizer and chat template (make benchmark-decode-profile passes it where they are not the built-in
+// ones). Another family's model without it (Inkling's), or a prompt token outside the model's vocabulary, is
+// refused before Metal opens.
 
 #include "benchmarks/ExpertRouting.hpp"
 #include "benchmarks/Sweep.hpp"
 #include "engine/Types.hpp"
 #include "model/Runtime.hpp"
 #include "model/RuntimeInstrumentation.hpp"
+#include "ops/MoE.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/Vision.hpp"
 #include "metal/BackendInstrumentation.hpp"
@@ -47,6 +57,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -109,6 +121,54 @@ void print(const std::string &title, const Table &table, double divisor,
   }
 }
 
+// feat/ds41-1.7.7 also printed, with --experts on, the routed experts of each (experts, rows) shape: the distinct
+// experts over the first 1..r rows a visit, a streamed-expert target's (384 experts) and its draft's (128) MoE
+// apart, for a cycle's bytes. 1.9.3 derives the cycle's Routing from the same snapshots (ExpertRouting.hpp's
+// routingOf); the curve is read here so the header keeps 1.9.3's shape.
+struct ShapeVisits final {
+  size_t visits = 0;
+  std::vector<double> prefix;
+};
+
+using ShapeTable = std::map<std::pair<uint32_t, uint32_t>, ShapeVisits>;
+
+// 功能：汇总已核验分组快照按（专家总数, 行数）分组的累计去重专家曲线。
+// 参数：snapshots 为 moe_group_routes_verified 的派发快照；routesPerToken 为每行的路由槽数；verifiedRows 为
+//       已核验的行数。
+// 返回值：（专家总数, 行数）→ 每次访问前 r 行累计去重专家数的和与访问次数。
+ShapeTable shapeVisitsOf(std::span<const metal::DispatchSnapshot> snapshots, uint32_t routesPerToken,
+                         uint32_t verifiedRows) {
+  ShapeTable table;
+  for (const metal::DispatchSnapshot &snapshot : snapshots) {
+    MoeGroupParams params{};
+    if (snapshot.parameters.size() < sizeof(params)) throw std::runtime_error("short MoE routing parameters");
+    std::memcpy(&params, snapshot.parameters.data(), sizeof(params));
+    if (!verifiedRows || verifiedRows > params.rows || !params.top_k || params.top_k > params.experts)
+      throw std::runtime_error("invalid MoE routing dimensions");
+    const uint64_t ids = uint64_t{params.rows} * routesPerToken;
+    if (routesPerToken < params.top_k || snapshot.buffer.size() / sizeof(uint32_t) < ids)
+      throw std::runtime_error("short MoE selection");
+    ShapeVisits &shape = table[{params.experts, verifiedRows}];
+    shape.prefix.resize(verifiedRows, 0.0);
+    ++shape.visits;
+    std::vector<uint8_t> seen(params.experts + 1, 0);
+    uint32_t distinct = 0;
+    for (uint64_t row = 0; row < verifiedRows; ++row) {
+      const auto *source = snapshot.buffer.data() + row * routesPerToken * sizeof(uint32_t);
+      for (uint32_t k = 0; k < params.top_k; ++k) {
+        uint32_t expert = 0;
+        std::memcpy(&expert, source + k * sizeof(uint32_t), sizeof expert);
+        expert = std::min(expert, params.experts);
+        if (!seen[expert]) {
+          seen[expert] = 1;
+          ++distinct;
+        }
+      }
+      shape.prefix[row] += double(distinct);
+    }
+  }
+  return table;
+}
 // "e1 e2-4 e5-8 e9-16 e17+": a routing's mean experts a visit by their routes.
 std::string routesHistogram(const Routing &routing) {
   char text[128];
@@ -118,7 +178,7 @@ std::string routesHistogram(const Routing &routing) {
 }
 
 // The routed experts of a cycle (--experts on).
-void printExperts(const std::string &title, const Routing &routing) {
+void printExperts(const std::string &title, const Routing &routing, const ShapeTable &byShape) {
   if (!routing.visits) {
     std::printf("%s routed experts: no MoE visit\n", title.c_str());
     return;
@@ -127,25 +187,49 @@ void printExperts(const std::string &title, const Routing &routing) {
               "routes; experts a visit of 1/2-4/5-8/9-16/17+ routes %s\n",
               title.c_str(), routing.visits, routing.rows, routing.topK, routing.distinct,
               routing.distinct / (double(routing.rows) * routing.topK), routesHistogram(routing).c_str());
+  // 每个（专家总数, 行数）组一行：前 1..rows 行的平均去重专家数，供按字节核算每周期读的路由专家。
+  for (const auto &[shape, group] : byShape) {
+    std::printf("%s routed experts of %u: %zu visits of %u rows, distinct over the first 1..%u rows:", title.c_str(),
+                shape.first, group.visits, shape.second, shape.second);
+    for (const double sum : group.prefix) std::printf(" %.2f", sum / double(group.visits));
+    std::printf("\n");
+  }
 }
 
 // The fused census of `cycles` captured cycles (--census on, --census-cycles): each pipeline's dispatches of a cycle, in
-// order and alone, run as one command kCensusRounds times, the median, cycle by cycle; the whole cycle alike. A line a
-// pipeline, the most time first: its dispatches a cycle, us a dispatch and ms a cycle, the median over the cycles that
-// ran it and their least and most, and, where `replayed` holds it, its replayed us a dispatch and how many times the
-// fused us that is. A pipeline of an indirect grid (~), such as a MoE expert pass, reads the grid and the tables of the
+// order and alone, run as one command kCensusRounds times, the median, cycle by cycle; the whole cycle alike, each as
+// its steady time: the difference of k and 3k back-to-back runs in one command over 2k, which drops the memory clock's
+// climb at a command's start. A line a pipeline, the most time first: its dispatches a cycle, us a dispatch and ms a
+// cycle, the median over the cycles that ran it and their least and most, and, where `replayed` holds it, its replayed
+// us a dispatch and how many times the fused us that is (the `attributed` cycles of `replayed`'s table; 0 without
+// --attribute). A pipeline of an indirect grid (~), such as a MoE expert pass, reads the grid and the tables of the
 // cycle's last dispatch that wrote them when its dispatches run alone, so its line is its last visit's routing, not
 // each visit's. Each cycle's routed experts head the lines (routingOf).
 constexpr uint32_t kCensusRounds = 3;
+constexpr double kCensusSpan = 8e-3;
+constexpr uint32_t kCensusRepeats = 256;
 void printCensus(metal::MetalBackend &backend, const std::string &title,
                  const std::vector<std::vector<metal::CapturedCommand>> &cycles,
-                 const std::vector<Routing> &routing, const Table &replayed, double fusedGpuSeconds) {
+                 const std::vector<Routing> &routing, const Table &replayed, uint32_t attributed,
+                 double fusedGpuSeconds) {
+  // 稳态耗时：派发在一条命令内重复 k 遍与 3k 遍（各 kCensusRounds 轮取中位），两者之差除以 2k。M5 Ultra 的内存在
+  // GPU 空闲时降频，连续负载约 3–4 ms 才回快档（2026-12-08 实测），差分去掉每条命令开头的升频损失；后端同一时刻
+  // 只允许一条命令在途，不能靠排在前面的预热命令。k 取单遍约 kCensusSpan 秒所需的遍数。
   const auto median = [&](std::span<const metal::ComputeDispatch> dispatches) {
-    std::vector<double> seconds;
-    for (uint32_t round = 0; round < kCensusRounds; ++round)
-      seconds.push_back(backend.submitCommandAsync(dispatches).wait().gpuSeconds);
-    std::sort(seconds.begin(), seconds.end());
-    return seconds[kCensusRounds / 2];
+    const auto timed = [&](uint32_t times) {
+      std::vector<metal::ComputeDispatch> repeated;
+      repeated.reserve(dispatches.size() * times);
+      for (uint32_t time = 0; time < times; ++time) repeated.insert(repeated.end(), dispatches.begin(), dispatches.end());
+      std::vector<double> seconds;
+      for (uint32_t round = 0; round < kCensusRounds; ++round)
+        seconds.push_back(backend.submitCommandAsync(repeated).wait().gpuSeconds);
+      std::sort(seconds.begin(), seconds.end());
+      return seconds[kCensusRounds / 2];
+    };
+    const double once = backend.submitCommandAsync(dispatches).wait().gpuSeconds;
+    const auto times = static_cast<uint32_t>(std::clamp(std::ceil(kCensusSpan / std::max(once, 1e-7)), 1.0,
+                                                        double(kCensusRepeats)));
+    return (timed(3 * times) - timed(times)) / (2.0 * times);
   };
   // The median and the least and most of values a cycle.
   struct Spread {
@@ -208,7 +292,7 @@ void printCensus(metal::MetalBackend &backend, const std::string &title,
     std::printf("%-44s %6.0f %10.2f %9.3f %9.3f %9.3f", label.c_str(), count, each, time.median * 1e3,
                 time.least * 1e3, time.most * 1e3);
     const auto found = replayed.find(name);
-    if (found != replayed.end()) {
+    if (attributed && found != replayed.end()) {
       const double replayedEach = found->second.gpuSeconds * 1e6 / double(found->second.dispatches);
       std::printf(" %11.2f %7.2f", replayedEach, replayedEach / each);
     }
@@ -475,6 +559,10 @@ struct Answer final {
   uint32_t tokens = kAnswerTokens;
 };
 
+// 功能：--group-prefill on 时每条 prefill 命令按生产调度器的命令行数（CommandLimits::commandRows，DS41 常驻专家为
+// 4 个 2048 行分块共 8192 行）提交，使跨分块合并 MoE（groupedMoePrefill）与生产一致；off（默认）每条命令一个 2048 行分块。
+bool gGroupPrefill = false;
+
 void prefill(model::Runtime &executor, Lane &lane,
              std::span<const uint32_t> prompt, const Answer &answer) {
   EngineRequest request;
@@ -498,7 +586,7 @@ void prefill(model::Runtime &executor, Lane &lane,
   uint32_t offset = 0;
   while (offset < prompt.size()) {
     const uint32_t count = std::min<uint32_t>(
-        model::ExecutionLimits::prefillTokenBudget,
+        gGroupPrefill ? executor.commandLimits().commandRows : model::ExecutionLimits::prefillTokenBudget,
         static_cast<uint32_t>(prompt.size()) - offset);
     BatchPlan plan{.kind = WorkKind::Prefill,
                    .items = {{lane.id, count, offset}},
@@ -539,6 +627,9 @@ std::vector<AnswerCycle> answerCycles;
 // lane's in its place, until profileWidth prints it: two builds that lay the
 // same rows (--step-rows) and compute them alike print the same digest.
 uint64_t outputDigest = 0;
+// 计时周期内（--step-log on）逐周期打印各 lane 保留的 token 及答案是否结束，用于跨构建比对输出前缀与剔除重启后的重放文本。
+bool tokenLog = false;
+uint64_t tokenLogCycle = 0;
 
 CycleTiming decodeCycle(metal::MetalBackend &backend,
                         model::Runtime &executor,
@@ -576,7 +667,14 @@ CycleTiming decodeCycle(metal::MetalBackend &backend,
     lanes[index].finished = results[index].finished || lanes[index].answered == lanes[index].budget;
     lanes[index].position += results[index].outputTokens.size() -
                              results[index].outputTokensWithoutKv;
+    if (tokenLog) {
+      std::printf("token log: cycle %llu lane %zu%s:", static_cast<unsigned long long>(tokenLogCycle), index,
+                  lanes[index].finished ? " end" : "");
+      for (const uint32_t token : results[index].outputTokens) std::printf(" %u", token);
+      std::printf("\n");
+    }
   }
+  if (tokenLog) ++tokenLogCycle;
   const auto finished = std::chrono::steady_clock::now();
   return {executor.telemetry().lastDecodeGpuSeconds,
           std::chrono::duration<double>(finished - started).count(),
@@ -595,7 +693,7 @@ int main(int argc, char **argv) {
                      "[--ple-memory auto|off|SIZE] [--ple-file-cache on|off|auto] "
                      "[--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--lane-rows R] [--activations auto|bf16] [--attribute on|off] [--census on|off] [--census-cycles N] [--experts on|off] "
                      "[--widths N] "
-                     "[--warmups on|off] [--warmup-widths N] [--serving-check on|off] "
+                     "[--warmups on|off] [--warmup-widths N] [--serving-check on|off] [--group-prefill on|off] [--online-markov on|off] "
                      "[--prompt chat|counting|FILE[,FILE...]] [--chat-tokens FILE] "
                      "[--step-log on|off] "
                      "[--temperature T [--seed S]] [--thinking-budget TOKENS] [--answer-tokens N]\n"
@@ -647,6 +745,8 @@ int main(int argc, char **argv) {
           {"--warmups", &warmups}, {"--step-log", &stepLog},
           {"--serving-check", &servingCheck}, {"--attribute", &attribute}, {"--census", &census},
           {"--experts", &routedExperts}};
+      // --plain R / --block-plans of feat/ds41-1.7.7 were parsed here through
+      // RuntimeInstrumentation::skipDraft / planBlocks; 1.9.3 has no such fields (port pending).
       for (int index = 3; index < argc; index += 2) {
         const std::string_view option(argv[index]);
         if (index + 1 >= argc)
@@ -677,6 +777,14 @@ int main(int argc, char **argv) {
           if (value != "auto" && value != "all")
             throw std::invalid_argument("--verify-rows takes auto or all");
           verifyRows = value == "all" ? model::VerifyRows::All : model::VerifyRows::Auto;
+        } else if (option == "--group-prefill") {
+          if (value != "on" && value != "off")
+            throw std::invalid_argument("--group-prefill takes on or off");
+          gGroupPrefill = value == "on";
+        } else if (option == "--online-markov") {
+          if (value != "on" && value != "off")
+            throw std::invalid_argument("--online-markov takes on or off");
+          setenv("SPLASH_DS41_ONLINE_MARKOV", value == "on" ? "1" : "0", 1);
         } else if (option == "--prompt") {
           counting = value == "counting";
           if (value != "chat" && !counting)
@@ -933,10 +1041,13 @@ int main(int argc, char **argv) {
         static_cast<void>(model::RuntimeInstrumentation::takeStepChoices(executor));
         answerCycles.clear();
         outputDigest = 0xcbf29ce484222325ULL;
+        tokenLog = stepLog;
+        tokenLogCycle = 0;
         for (uint32_t cycle = 0; cycle < cycles; ++cycle) {
           fused.push_back(decodeCycle(backend, executor, active));
           refill(active);
         }
+        tokenLog = false;
         // Attribute only the timed cycles. Replays, --experts and --census
         // run more cycles and would inflate the per-cycle counts below.
         const auto measured = experts ? experts->stats() : model::ExpertStoreStats{};
@@ -1003,18 +1114,26 @@ int main(int argc, char **argv) {
           print(title, replayed, cycles, median.gpuSeconds);
         }
         // Binding 0 of the verified grouping is the selected ids, seven
-        // before the last (lane rows). Prefetch predictions don't dispatch a verified grouping.
-        const auto routedCycle = [&] {
+        // before the last (lane rows). Prefetch predictions don't dispatch a
+        // verified grouping. --experts runs --cycles cycles a width: one
+        // cycle's sample is too few.
+        const auto routedCycle = [&](uint32_t runs) {
           BackendInstrumentation::snapshotEvery(backend, "moe_group_routes_verified", 7);
-          static_cast<void>(decodeCycle(backend, executor, active));
+          for (uint32_t run = 0; run < runs; ++run) {
+            static_cast<void>(decodeCycle(backend, executor, active));
+            refill(active);
+          }
           BackendInstrumentation::snapshotEvery(backend, {}, 0);
           uint32_t verifiedRows = 0;
           for (uint32_t lane = 0; lane < active.size(); ++lane)
             verifiedRows += model::RuntimeInstrumentation::lastVerifyRows(executor, lane);
-          return routingOf(BackendInstrumentation::takeSnapshots(backend), routesPerToken, verifiedRows);
+          const std::vector<metal::DispatchSnapshot> snapshots = BackendInstrumentation::takeSnapshots(backend);
+          return std::pair{routingOf(snapshots, routesPerToken, verifiedRows),
+                           shapeVisitsOf(snapshots, routesPerToken, verifiedRows)};
         };
         if (routedExperts) {
-          printExperts(title, routedCycle());
+          const auto [routing, byShape] = routedCycle(cycles);
+          printExperts(title, routing, byShape);
           refill(active);
         }
         if (census) {
@@ -1023,12 +1142,12 @@ int main(int argc, char **argv) {
           std::vector<Routing> routing;
           for (uint32_t cycle = 0; cycle < censusCycles; ++cycle) {
             BackendInstrumentation::captureCommands(backend, true);
-            routing.push_back(routedCycle());
+            routing.push_back(routedCycle(1).first);
             BackendInstrumentation::captureCommands(backend, false);
             captured.push_back(BackendInstrumentation::takeCapturedCommands(backend));
             refill(active);
           }
-          printCensus(backend, title, captured, routing, replayed, median.gpuSeconds);
+          printCensus(backend, title, captured, routing, replayed, attribute ? cycles : 0, median.gpuSeconds);
         }
         return measured;
       };

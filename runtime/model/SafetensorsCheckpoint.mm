@@ -28,7 +28,7 @@ uint32_t elementBytes(const std::string &type) {
   if (type == "BF16" || type == "F16" || type == "I16" || type == "U16") return 2;
   if (type == "F32" || type == "I32" || type == "U32") return 4;
   if (type == "F64" || type == "I64" || type == "U64") return 8;
-  if (type == "BOOL" || type == "I8" || type == "U8" || type == "F8_E4M3") return 1;
+  if (type == "BOOL" || type == "I8" || type == "U8" || type == "F8_E4M3" || type == "F8_E8M0") return 1;
   throw WeightStoreError("unsupported safetensors dtype: " + type);
 }
 
@@ -163,6 +163,7 @@ TrellisCode oqhCode(std::string_view name) {
 }
 
 struct SafetensorsCheckpoint::Impl {
+  std::filesystem::path directory;
   std::vector<std::unique_ptr<WeightSource>> files;
   TensorIndex tensors;
   std::map<std::string, OqhProjection, std::less<>> projections;
@@ -172,6 +173,7 @@ struct SafetensorsCheckpoint::Impl {
 SafetensorsCheckpoint::SafetensorsCheckpoint(const std::filesystem::path &directory, SourceContents contents,
                                              const OqhManifest *manifest)
     : impl_(std::make_unique<Impl>()) {
+  impl_->directory = directory;
   impl_->contents = contents;
   @autoreleasepool {
     uint64_t metadataBytes = 0;
@@ -253,6 +255,10 @@ std::vector<std::string> SafetensorsCheckpoint::names(std::string_view prefix) c
     result.push_back(it->first);
   return result;
 }
+// 功能：返回 safetensors 检查点目录路径。
+// 参数：无。
+// 返回值：目录路径常引用。
+const std::filesystem::path &SafetensorsCheckpoint::directory() const noexcept { return impl_->directory; }
 void SafetensorsCheckpoint::checkUnchanged() const { for (const auto &source : impl_->files) source->checkUnchanged(); }
 
 } // namespace splash::model

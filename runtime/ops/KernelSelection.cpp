@@ -7,6 +7,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
+#include <ranges>
+#include <span>
+#include <string_view>
 
 namespace splash::ops {
 namespace {
@@ -229,6 +233,20 @@ UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept
   if (!up) return {};
   const std::vector<QuantizedSegment> &segments = up->blocks().segments;
   UnitFormats unit{.segments = segmentFormats(projections), .rotated = up->rotation && (!gate || gate->rotation)};
+  // DeepSeek-V4.1 prefill overrides: whether every segment takes the int8 prefill path, and
+  // whether a Q8_0 segment is present (the Ultra switch falls back to bf16 there).
+  bool quantized = false;
+  unit.prefillInt8Takes = true;
+  for (const Projection *p : projections) {
+    if (!p) continue;
+    for (const QuantizedSegment &s : p->blocks().segments) {
+      if (s.isFloat()) continue;
+      unit.prefillInt8Takes = unit.prefillInt8Takes && quant_prefill_int8_format(s.formatId);
+      unit.hasQ80 = unit.hasQ80 || s.formatId == GGUF_FMT_Q80;
+      quantized = true;
+    }
+  }
+  unit.prefillInt8Takes = quantized && unit.prefillInt8Takes;
   if (gate) {
     const std::vector<QuantizedSegment> &gates = gate->blocks().segments;
     unit.oneFormat = segments.size() == 1 && gates.size() == 1 && !segments.front().isFloat() &&
@@ -241,7 +259,11 @@ UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept
 }
 
 UnitFormats unitFormats(const ProjectionShape &shape) noexcept {
-  return {.segments = shape.formats, .rotated = shape.rotated};
+  const uint32_t inputs = shape.formats.prefillInt8Inputs;
+  return {.segments = shape.formats,
+          .rotated = shape.rotated,
+          .prefillInt8Takes = inputs != 0 && inputs != UINT32_MAX,
+          .hasQ80 = shape.hasQ80};
 }
 
 static bool int8AtAnyRows(const KernelCalibration &calibration, Int8Activations int8Activations, LinearWorkload w,
@@ -509,6 +531,61 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
     config.trellisWide = config.expertTile == MoeExpertTile::M32 && rows >= calibration.moe.trellisWideRows;
   }
   return config;
+}
+
+// 功能：检查是否启用单共享切片 MXFP4 / MXFP4+Q8_0 融合 BM=64 INT8 MoE 预填充通道（默认开启，设 SPLASH_DS41_MOE_INT8=0/off/false 可退回 staged BF16 对照）。
+// 参数：无。
+// 返回值：启用返回 true，显式关闭返回 false。
+bool mxfp4MoeInt8Enabled() noexcept {
+  const char *env = std::getenv("SPLASH_DS41_MOE_INT8");
+  if (!env || !env[0]) return true;
+  const std::string_view value(env);
+  return value != "0" && value != "false" && value != "off" && value != "FALSE" && value != "OFF";
+}
+
+// 功能：判断模型全部 MoE 块是否为单共享切片 MXFP4 同构、MXFP4+Q8_0 或 MXFP4+MXFP8 混合布局（匹配融合 BM=64 INT8 内核）。
+// 参数：shape MoE 形状定义；blocks 所有层的 MoE 权重块指针切片。
+// 返回值：满足条件返回 true，否则返回 false。
+bool isFusedMxfp4MoeBlocks(const MoeShape &shape, std::span<const BlockMoeWeights *const> blocks) noexcept {
+  const CompiledMoeRouting *routing = shape.compiledRouting();
+  if (!routing || routing->sharedSlices != 1 || !routing->activationSuffix.empty() || blocks.empty()) return false;
+  const auto takes = [](const BlockExpertProjection &p) {
+    return p.routed.formatId == GGUF_FMT_MXFP4 &&
+           (p.shared.formatId == GGUF_FMT_MXFP4 || p.shared.formatId == GGUF_FMT_Q80 ||
+            p.shared.formatId == GGUF_FMT_MXFP8);
+  };
+  return std::ranges::all_of(blocks, [&](const BlockMoeWeights *block) {
+    return takes(block->gate) && takes(block->up) && takes(block->down) &&
+           block->gate.shared.formatId == block->up.shared.formatId &&
+           block->gate.shared.formatId == block->down.shared.formatId;
+  });
+}
+
+// 功能：判断模型全部 MoE 块是否满足 M5 Metal 4 INT8 专家预填充通道的路由与权重格式要求。
+// 参数：shape MoE 结构定义；blocks 所有层的 MoE 权重块指针切片。
+// 返回值：对 af4g64/af5g64 同构块及单共享切片 MXFP4 / MXFP4+Q8_0 块返回 true（可通过 SPLASH_DS41_MOE_INT8=0 关闭 MXFP4 路径）。
+bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *const> blocks) noexcept {
+  // moe_int8.metal compiles the passes for a routing of one or two shared
+  // slices (slicesSuffix "" and "_s2") whose gate/up applies SiLU (no
+  // activationSuffix), in the formats quant_moe_int8_format takes, plus the
+  // fused BM=64 MXFP4 / MXFP4+Q8_0 passes for single-shared-slice models.
+  const CompiledMoeRouting *routing = shape.compiledRouting();
+  if (!routing || (routing->sharedSlices != 1 && routing->sharedSlices != 2) || !routing->activationSuffix.empty())
+    return false;
+  if (mxfp4MoeInt8Enabled() && isFusedMxfp4MoeBlocks(shape, blocks)) return true;
+  const auto takes = [](const BlockExpertProjection &p) {
+    return p.routed.formatId == p.shared.formatId && quant_moe_int8_format(p.routed.formatId);
+  };
+  return !blocks.empty() && std::ranges::all_of(blocks, [&](const BlockMoeWeights *block) {
+    return takes(block->gate) && takes(block->up) && takes(block->down);
+  });
+}
+
+// 功能：判断模型 MoE 块是否启用融合 BM=64 INT8 宽瓦片（仅单共享切片 MXFP4 / MXFP4+Q8_0 且未被环境变量关闭时启用）。
+// 参数：shape MoE 形状定义；blocks 所有层的 MoE 权重块指针切片。
+// 返回值：启用宽瓦片返回 true，否则返回 false。
+bool moeInt8WideTile(const MoeShape &shape, std::span<const BlockMoeWeights *const> blocks) noexcept {
+  return mxfp4MoeInt8Enabled() && isFusedMxfp4MoeBlocks(shape, blocks);
 }
 
 } // namespace splash::ops

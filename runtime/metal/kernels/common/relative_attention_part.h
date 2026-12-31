@@ -19,8 +19,10 @@ constant constexpr ushort SplashRelativeKvHeads = SPLASH_RELATIVE_ATTENTION_KV_H
 constant constexpr ushort SplashRelativeHeadDim = SPLASH_RELATIVE_ATTENTION_HEAD_DIM;
 constant constexpr ushort SplashRelativeQueryHeads = SPLASH_RELATIVE_ATTENTION_QUERY_HEADS;
 constant constexpr ushort SplashRelativeSimdgroups = SplashRelativeHeadDim / 32;
-// Distances a page's product takes: a page's 32 tokens and the 16 positions a part can span.
-constant constexpr ushort SplashRelativeSpan = 48, SplashRelativeSlack = 15;
+// Distances a page's product takes: a page's 32 tokens and the slack, which must hold a tree's deepest row.
+// DeepSeek-V4.1 的宽 Copy Draft 把 32 行校验预算用满（SPLASH_TARGET_VERIFY_ROWS = 32），树深可达 31，
+// 因此 slack 由 15 放宽到 31（span 48 -> 64，仍等于 KvPageTokens + Slack + 1，且不超 TABLE_PAD = 64）。
+constant constexpr ushort SplashRelativeSpan = 64, SplashRelativeSlack = 31;
 // A token past every position a sequence reaches.
 constant constexpr uint SplashRelativeUnseen = 1u << 30;
 static_assert(SPLASH_TARGET_VERIFY_ROWS - 1 <= SplashRelativeSlack, "a tree's depths lie within the slack");

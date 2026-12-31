@@ -29,8 +29,12 @@ std::array<uint64_t, targetTensorCount> targetTensorBytes(const QwenTargetGeomet
   put(TargetTensor::GdnHidden, recurrent.hidden);
   put(TargetTensor::Intermediate, bytesFor<uint16_t>(rows * target.intermediateSize));
   put(TargetTensor::FullPacked, bytesFor<uint16_t>(rows * target.packedFullWidth));
+  // The paged attention's scratch, which a target whose attention runs on
+  // its own scratch has none of (QwenTargetGeometry::pagedAttention).
+  const uint64_t attentionRows = target.pagedAttention() ? rows : 0;
   put(TargetTensor::FullQueries,
-      bytesFor<uint16_t>(uint64_t{target.attentionQueryHeads} * stagedRows * target.attentionHeadDimension));
+      bytesFor<uint16_t>(uint64_t{target.attentionQueryHeads} * (attentionRows ? stagedRows : 0) *
+                         target.attentionHeadDimension));
   put(TargetTensor::AttentionPartials, shape.attention.partialsBytes);
   put(TargetTensor::AttentionStatistics, shape.attention.statisticsBytes);
   if (shape.stepSplits) {
@@ -143,9 +147,10 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
   for (const auto &projection : geometry.target.prefillProjections)
     linear.include(operators.linear().scratchSize(projection, rows));
   const auto &draft = geometry.draft;
-  for (const ops::ProjectionShape projection :
-       {ops::ProjectionShape{draft.hiddenSize, draft.targetHiddenSize()}, {draft.contextKvSize(), draft.hiddenSize}})
-    linear.include(operators.draftLinear().scratchSize(projection, rows));
+  if (draft.dflash())
+    for (const ops::ProjectionShape projection :
+         {ops::ProjectionShape{draft.hiddenSize, draft.targetHiddenSize()}, {draft.contextKvSize(), draft.hiddenSize}})
+      linear.include(operators.draftLinear().scratchSize(projection, rows));
   put(PrefillTensor::LinearPartials, linear.partials);
   put(PrefillTensor::LinearCounters, linear.counters);
   put(PrefillTensor::LinearTable, linear.input);
@@ -211,8 +216,10 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
   auto put = [&](DecodeTensor tensor, uint64_t bytes) { result[static_cast<uint32_t>(tensor)] = bytes; };
   // Sizes are per lane; first the step's rows.
   const uint64_t r = kDecodeRows;
+  // A lane's tree takes a verify block's rows.
+  const uint64_t v = ExecutionLimits::maximumVerifyRows;
   put(DecodeTensor::InputTokens, bytesFor<uint32_t>(r));
-  put(DecodeTensor::DraftPositions, bytesFor<uint32_t>(r));
+  put(DecodeTensor::DraftPositions, bytesFor<uint32_t>(v));
   put(DecodeTensor::ContextProjected,
       bytesFor<uint16_t>(r * geometry.draft.hiddenSize));
   put(DecodeTensor::ContextHidden,
@@ -225,9 +232,9 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
   put(DecodeTensor::DraftQueryValues, draftWorkspace.queryValuesBytes);
   // One table per lane serves the verify block, the draft and its context commit, which all use a prefix of it.
   put(DecodeTensor::DraftRopeCos,
-      bytesFor<float>(r * geometry.draftRotaryPairs()));
+      bytesFor<float>(v * geometry.draftRotaryPairs()));
   put(DecodeTensor::DraftRopeSin,
-      bytesFor<float>(r * geometry.draftRotaryPairs()));
+      bytesFor<float>(v * geometry.draftRotaryPairs()));
   put(DecodeTensor::FinalHidden,
       bytesFor<uint16_t>(r * geometry.target.hiddenSize));
   put(DecodeTensor::Logits,
@@ -238,7 +245,7 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
   put(DecodeTensor::TargetPartialMasses, samplingWorkspace.partialMassesBytes);
   put(DecodeTensor::TargetVocabularyRows, samplingWorkspace.vocabularyRowsBytes);
   put(DecodeTensor::ConstraintMasks,
-      bytesFor<uint32_t>(uint64_t{ExecutionLimits::maximumStepTokens} *
+      bytesFor<uint32_t>((v + 1) *
                          geometry.maskWords()));
   put(DecodeTensor::OutputTokens, bytesFor<uint32_t>(r));
   put(DecodeTensor::RetainedCount, sizeof(uint32_t));
@@ -273,8 +280,7 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
   put(DecodeTensor::TopPartialIds, selectorWorkspace.partialIdsBytes);
   put(DecodeTensor::TopPartialValues, selectorWorkspace.partialValuesBytes);
   put(DecodeTensor::TreeRows, bytesFor<ops::TreeRow>(r));
-  // A lane's tree has as many rows as its verify block.
-  const uint64_t v = ExecutionLimits::targetVerifyRows;
+  put(DecodeTensor::VerifySources, bytesFor<uint32_t>(v));
   put(DecodeTensor::DraftTreeTokens, bytesFor<uint32_t>(v));
   put(DecodeTensor::DraftTrees, bytesFor<ops::TreeRow>(v));
   put(DecodeTensor::DraftTreeScores, bytesFor<float>(2 * v));
@@ -347,7 +353,8 @@ uint64_t decodeArenaBaseBytes(const RuntimeGeometry &geometry,
   for (uint32_t index = 0; index < sizes.size(); ++index) {
     const auto tensor = static_cast<DecodeTensor>(index);
     const uint32_t shares =
-        decodeTensorShares(tensor, decodeTensorArenaLanes(tensor, geometry.target.lanes, draftLanes));
+        decodeTensorShares(tensor, decodeTensorArenaLanes(tensor, geometry.target.lanes, draftLanes),
+                           geometry.target.verifyRows);
     bytes = checkedAdd(bytes, alignUp(checkedMultiply(sizes[index], shares, "decode tensor")), "decode arena");
   }
   return bytes;
@@ -357,9 +364,16 @@ ops::LinearScratchSize DecodeArena::linearScratchSize(
     const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators) {
   const auto &d = geometry.draft;
   ops::LinearScratchSize result;
-  // The vocabulary head, shared with the draft, is among the target's projections.
+  // A step's rows: the target's projections, the vocabulary head shared with
+  // the draft among them, and the draft's context projections. 全部解码投影（含 DeepSeek-V4.1 的 5–8 路宽步）
+  // 统一使用 operators.decodeLinear() 以支持最多 128 行的双行组解码瓦片与 FP32 logits 投影。
+  const ops::Linear &targetDecodeLinear = operators.decodeLinear();
   for (const auto &p : geometry.target.decodeProjections)
-    result.include(operators.decodeLinear().scratchSize(p, geometry.target.stepRows()));
+    result.include(targetDecodeLinear.scratchSize(p, geometry.target.stepRows()));
+  // DSpark's projections run on scratch of its own (DSparkDraft), and a model
+  // without a draft has none.
+  if (!d.dflash())
+    return result;
   for (const ops::ProjectionShape shape :
        {ops::ProjectionShape{d.hiddenSize, d.targetHiddenSize()}, {d.contextKvSize(), d.hiddenSize}})
     result.include(operators.draftDecodeLinear().scratchSize(shape, geometry.target.stepRows()));

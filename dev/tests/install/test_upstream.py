@@ -15,6 +15,8 @@ import sys
 import tempfile
 import threading
 import time
+
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -28,8 +30,10 @@ from dev.tests.installer_fixtures import (
     CONFIGS,
     DENSE,
     DRAFT_COMMIT,
+    DRAFTLESS,
     FLINT,
     GGUF_CONFIGS,
+    GGUF_ONLY,
     INKLING,
     ISTA,
     ISTA_FIRST,
@@ -483,6 +487,13 @@ class UpstreamTest(unittest.TestCase):
             sorted(fake.downloads), [f"{own}/config.json", f"{own}/model.safetensors"]
         )
 
+    def test_every_family_names_its_own_draft_repository(self):
+        repos = [family.draft_repo for family in families.FAMILIES if family.draft_repo]
+        for repo in repos:
+            with self.subTest(repo=repo):
+                self.assertEqual(models.validate_repo_id(repo), repo)
+        self.assertEqual(len(set(repos)), len(repos))
+
     def test_the_engine_says_what_weights_auto_changes_of_an_assemblys_target(self):
         # Of the target's files, linked as the assembly links them.
         root = self.root / "files"
@@ -556,8 +567,12 @@ class UpstreamTest(unittest.TestCase):
         self.assertIsNone(upstream._reasoning(MOE.name, files))
 
     def test_family_is_identified_by_architecture_not_name(self):
-        # The engine's model-check, with and without the draft.
+        # The engine's check (its model-check command), with and without the
+        # draft, of each family an MLX checkpoint serves (Inkling 2's
+        # release's).
         for family in families.FAMILIES:
+            if family in GGUF_ONLY:
+                continue
             config = mlx_target(self.root / family.name, family) / "config.json"
             draft = draft_dir(self.root / family.name / "draft", family)
             vision = "safetensors" if family.vision else "none"
@@ -567,7 +582,13 @@ class UpstreamTest(unittest.TestCase):
                     family,
                 )
 
-        # Also of a GGUF: another family's draft is refused.
+        # Qwen3.8-Flash-Next, Flint, Inkling 2 and DeepSeek-V4.1-Flash load
+        # from a GGUF too: the config the installer derives from it and its
+        # header name the family, with and without its draft (Flint's flat
+        # config, its release's keys, and a test draft naming one of its
+        # reserved tokens as its mask; Inkling 2's release draft;
+        # DeepSeek-V4.1-Flash, which has none, by its release's config), and
+        # another family's draft is refused.
         def headers(family):
             directory = self.root / family.name / "target"
             directory.mkdir(parents=True, exist_ok=True)
@@ -579,7 +600,12 @@ class UpstreamTest(unittest.TestCase):
         for family in GGUF_CONFIGS:
             configs = CONFIGS / family.name.lower()
             gguf_check = headers(family)
-            for arguments in ({}, {"draft": configs / "draft" / "config.json"}):
+            drafts = (
+                ({},)
+                if family in DRAFTLESS
+                else ({}, {"draft": configs / "draft" / "config.json"})
+            )
+            for arguments in drafts:
                 self.assertIs(
                     upstream.check_model(
                         "gguf",
@@ -609,6 +635,18 @@ class UpstreamTest(unittest.TestCase):
             ),
             INKLING,
         )
+        for family in DRAFTLESS:
+            configs = CONFIGS / family.name.lower()
+            with self.assertRaisesRegex(
+                models.ModelError, "decodes without a DFlash2 draft"
+            ):
+                upstream.check_model(
+                    "gguf",
+                    "none",
+                    configs / "config.json",
+                    draft=draft_dir(self.root / "draft", DENSE) / "config.json",
+                    **headers(family),
+                )
         flash = families.named("Qwen3.8-Flash-Next")
         configs = CONFIGS / flash.name.lower()
         gguf_check = headers(flash)
@@ -1057,6 +1095,65 @@ class UpstreamTest(unittest.TestCase):
         ):
             self.assertIsNone(upstream.weights_note(checked))
 
+    def test_a_model_splash_cannot_serve_is_refused_before_its_vision_tower(self):
+        # A model of another size with an MLX tower, as Qwen3.5-4B is, is
+        # refused for what it is, before anything but config.json is fetched.
+        # A BF16 release as transformers saves it is served now that 1.9.3
+        # loads its stored weights as Q8_0, so the release case of the ds41
+        # test, refused for requiring an MLX checkpoint, has no refusal left.
+        def tower(root, prefix):
+            shards = {
+                prefix + "blocks.0.attn.qkv.weight": "model-00001-of-00002.safetensors",
+                "lm_head.weight": "model-00002-of-00002.safetensors",
+            }
+            # The merged install reads each shard's header before it refuses
+            # the family by its configuration (check_headers); a release as
+            # transformers saves it holds BF16 tensors, not the fixture's
+            # packed ones.
+            language = {
+                name: ("BF16", shape)
+                for name, (_, shape) in safetensors_tensors(DENSE).items()
+            }
+            tensors = qwen_tower(DENSE, prefix) | language
+            placed = dict.fromkeys(language, "model-00002-of-00002.safetensors") | shards
+            (root / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": placed})
+            )
+            for shard in set(placed.values()):
+                fixture_files.write_safetensors_header(
+                    root / shard,
+                    {
+                        name: tensors.get(name, ("BF16", (1,)))
+                        for name, at in placed.items()
+                        if at == shard
+                    },
+                )
+            (root / "preprocessor_config.json").write_text(json.dumps(PROCESSOR))
+
+        def other_size(root):
+            mlx_target(root, DENSE, changes={"hidden_size": 2560})
+            tower(root, "vision_tower.")
+
+        fake = FakeHub(self, self.cache)
+        for model, build, refusal in (
+            (
+                "mlx-community/Qwen3.5-4B-MLX-4bit",
+                other_size,
+                UNSUPPORTED.format(
+                    "text config hidden_size: safetensors 2560, Qwen3.8-27B 5120"
+                ),
+            ),
+        ):
+            fake.publish(model, "a" * 40, build)
+            fake.downloads.clear()
+            with self.subTest(model=model):
+                for language_only in (False, True):
+                    with self.assertRaisesRegex(models.ModelError, refusal):
+                        self.prepare(
+                            selection(self.root, model, language_only=language_only)
+                        )
+                self.assertEqual(fake.downloads, [f"{model}/config.json"])
+
     def test_a_stop_ends_the_reads_of_a_checkpoint_s_headers_at_once(self):
         # Not once each read in flight ends: the app kills the installer 5 s on.
         started, release = threading.Event(), threading.Event()
@@ -1223,6 +1320,72 @@ class UpstreamTest(unittest.TestCase):
             "draft/" + upstream.DRAFT_MASK_EMBEDDING,
             assembly.verify(chosen.link)["files"],
         )
+
+    def test_draft_model_none_installs_the_target_alone(self):
+        fake = FakeHub(self, self.cache)
+        fake.publish(
+            "someone/my-favourite-model", "a" * 40, lambda p: mlx_target(p, MOE)
+        )
+        chosen = selection(
+            self.root, "someone/my-favourite-model", draft_model=models.NO_DRAFT
+        )
+        self.prepare(chosen)
+        self.prepare(chosen)
+        self.assertNotIn(MOE.draft_repo, [repo for repo, _ in fake.requests])
+        record = assembly.verify(chosen.link)
+        self.assertEqual(
+            record["sources"]["draft"], {"repo": models.NO_DRAFT, "revision": None}
+        )
+        self.assertFalse((chosen.link / "draft").exists())
+
+    def test_source_assembly_pairs_the_draft_by_architecture(self):
+        fake = FakeHub(self, self.cache)
+        fake.publish(
+            "someone/my-favourite-model", "a" * 40, lambda p: mlx_target(p, MOE)
+        )
+        fake.publish(MOE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, MOE))
+        # The name says nothing about the model; the configuration does.
+        chosen = selection(self.root, "someone/my-favourite-model")
+        self.prepare(chosen)
+        self.assertEqual(
+            fake.requests,
+            [
+                ("someone/my-favourite-model", None),
+                (MOE.draft_repo, None),
+            ],
+        )
+        record = assembly.verify(chosen.link)
+        self.assertEqual(record["family"], MOE.name)
+        # The merged model check reads the checkpoint's header, so what
+        # --weights auto does to its weights is answered: nothing, as they
+        # are stored quantized already. The ds41 test expected it unsaid.
+        self.assertFalse(record["quantizable_weights"])
+        self.assertEqual(
+            record["sources"],
+            {
+                "target": {"repo": chosen.model, "revision": "a" * 40},
+                "draft": {"repo": MOE.draft_repo, "revision": DRAFT_COMMIT},
+            },
+        )
+        self.assertEqual(record["vision_format"], "none")
+        self.assertFalse((chosen.link / "manifest.json").exists())
+        self.assertFalse((chosen.link / "vision").exists())
+        snapshot = fake.snapshot(chosen.model, "a" * 40)
+        for name in ("tokenizer.json", "tokenizer_config.json"):
+            self.assertEqual(
+                (chosen.link / "tokenizer" / name).readlink(), snapshot / name
+            )
+        # The paths the native loaders and the tokenizer read (assembly.py),
+        # and no other copy of the configuration.
+        for name in ("config.json", "tokenizer/config.json"):
+            self.assertEqual((chosen.link / name).readlink(), snapshot / "config.json")
+        self.assertFalse((chosen.link / "target/config.json").exists())
+        self.assertEqual(
+            (chosen.link / "draft/model.safetensors").read_bytes(), b"draft"
+        )
+        (snapshot / "tokenizer.json").write_text("changed size")
+        with self.assertRaises(models.ModelError):
+            assembly.verify(chosen.link)
 
     def test_mlx_vision_links_only_the_shards_holding_the_tower(self):
         shards = {
@@ -2986,6 +3149,12 @@ class UpstreamTest(unittest.TestCase):
                 (broken / "draft/config.json").write_text(config)
                 with self.assertRaises(models.ModelError):
                     assembly.vocabulary(broken)
+        gguf_draft = self.root / "gguf-draft"
+        gguf_draft.mkdir(parents=True)
+        (gguf_draft / "config.json").write_text(
+            '{"model_type": "deepseek_v41", "text_config": {"vocab_size": 129280}}'
+        )
+        self.assertEqual(assembly.vocabulary(gguf_draft), 129280)
 
     def test_a_recorded_path_that_climbs_out_of_its_snapshot_is_never_freed(self):
         fake, chosen = self.installed()
@@ -3549,6 +3718,69 @@ class UpstreamTest(unittest.TestCase):
                     errors.getvalue(),
                     f"error: {MODEL} is not installed in {self.root}\n",
                 )
+
+
+class DSparkDraftTest(unittest.TestCase):
+    """DeepSeek-V4.1-Flash's DSpark drafts: the one dspark*.gguf file of a
+    repository, or a --draft-model GGUF whatever its name, linked as
+    draft/<name>.gguf."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.target = types.SimpleNamespace(
+            family=families.named("DeepSeek-V4.1-Flash")
+        )
+
+    def files(self, *names):
+        paths = {}
+        for name in names:
+            (self.root / name).write_bytes(b"GGUF")
+            paths[name] = self.root / name
+        return paths
+
+    def test_a_repository_installs_its_one_dspark_gguf(self):
+        paths = self.files("dspark-Model-Q8_0.gguf", "Model-Q4_K_M.gguf", "config.json")
+        repo = hub.Repository("unsloth/Model-GGUF", "a" * 40, set(paths), paths)
+        self.assertEqual(
+            upstream.draft_files(repo, self.target),
+            {"draft/dspark-Model-Q8_0.gguf": paths["dspark-Model-Q8_0.gguf"]},
+        )
+
+    def test_a_repository_of_none_or_several_is_refused(self):
+        for names in (("Model-Q4_K_M.gguf",), ("dspark-a.gguf", "DSpark-b.gguf")):
+            paths = self.files(*names)
+            repo = hub.Repository("unsloth/Model-GGUF", "a" * 40, set(paths), paths)
+            with (
+                self.subTest(names=names),
+                self.assertRaisesRegex(
+                    models.ModelError, "does not hold one DSpark GGUF"
+                ),
+            ):
+                upstream.draft_files(repo, self.target)
+
+    def test_a_local_gguf_is_the_draft_whatever_its_name(self):
+        path = self.files("my-draft.gguf")["my-draft.gguf"]
+        repo = hub.Repository.local_draft(path)
+        self.assertEqual(
+            upstream.draft_files(repo, self.target), {"draft/my-draft.gguf": path}
+        )
+
+    def test_draft_model_keeps_the_name_of_a_link_to_a_blob(self):
+        # A Hub cache's snapshot links each file to its blob, which has no
+        # .gguf name.
+        blob = self.root / ("b" * 64)
+        blob.write_bytes(b"GGUF")
+        link = self.root / "dspark-Model-Q8_0.gguf"
+        link.symlink_to(blob)
+        with contextlib.chdir(self.root):
+            self.assertEqual(
+                models.parse_draft_model("dspark-Model-Q8_0.gguf"), str(link)
+            )
+        self.assertEqual(
+            hub.Repository.local_draft(link).files, {"dspark-Model-Q8_0.gguf"}
+        )
 
 
 if __name__ == "__main__":

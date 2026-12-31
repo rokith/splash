@@ -295,10 +295,17 @@ TEST(ImageRunsLeaveOutTheRowBreaks) {
               imageRuns(broken, true, 7, 10) == Runs{{7, 2, 1}, {9, 3, 1}} && imageRuns(broken, true, 8, 9).empty() &&
               imageRuns(broken, true, 12, 20).empty(),
           "an image's runs do not stop at its row breaks and the chunk's ends");
+  // DeepSeek-V4.1's tower takes its grid whole: its tokens count merged tokens a side, breaks or not.
+  // Its downsample of 3 turns the 4 x 6 grid into 2 x 2 merged tokens, a newline after each row and two delimiters.
+  const ImageSpan dsWhole{.offset = 5, .tokens = 8, .gridHeight = 4, .gridWidth = 6},
+      dsBroken{.offset = 5, .tokens = 9, .gridHeight = 4, .gridWidth = 6};
+  require(!imageSpansValidationError({&dsWhole, 1}, 20, ops::kDeepSeek41ImagePatchPixels, 0, true, true) &&
+              imageSpansValidationError({&dsBroken, 1}, 20, ops::kDeepSeek41ImagePatchPixels, 0, true, true),
+          "a DeepSeek span's tokens are not its grid's merged tokens");
   for (const bool rowBreaks : {false, true}) {
     const ImageSpan &span = rowBreaks ? broken : whole;
-    require(!imageSpansValidationError({&span, 1}, 20, 14, 0, rowBreaks) &&
-                imageSpansValidationError({&span, 1}, 20, 14, 0, !rowBreaks),
+    require(!imageSpansValidationError({&span, 1}, 20, ops::kImagePatchPixels, 0, rowBreaks, false) &&
+                imageSpansValidationError({&span, 1}, 20, ops::kImagePatchPixels, 0, !rowBreaks, false),
             "a span's tokens are not its grid's with the tower's row breaks");
   }
 }

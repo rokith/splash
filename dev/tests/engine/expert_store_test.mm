@@ -105,6 +105,15 @@ constexpr MoeShape kShapes[] = {{1024, 16, 4, 512},
                                  .expertIntermediateSize = 512,
                                  .router = splash::ops::MoeRouter::SigmoidNormalized,
                                  .sharedSlices = 2,
+                                 .sharedGate = false},
+                                {.hiddenSize = 256,
+                                 .experts = 384,
+                                 .expertsPerToken = 6,
+                                 .expertIntermediateSize = 512,
+                                 .router = splash::ops::MoeRouter::SqrtSoftplusNormalized,
+                                 .routeScale = 1.5f,
+                                 .swigluLimit = 10.0f,
+                                 .sharedSlices = 1,
                                  .sharedGate = false}};
 
 // Flash-Next's expert itself: its rows' 80 and 20 groups are not whole spans of the load (MOE_EXPERT_LOAD_SPAN).

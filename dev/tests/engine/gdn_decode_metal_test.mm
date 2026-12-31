@@ -42,7 +42,7 @@ using namespace splash::ops;
 using splash::test::chainPath;
 using namespace splash::test;
 
-constexpr uint32_t kRows = SPLASH_TARGET_VERIFY_ROWS;
+constexpr uint32_t kRows = SPLASH_QWEN_VERIFY_ROWS;
 constexpr uint32_t kMaxLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
 constexpr uint32_t kHeadDim = 128;
 constexpr uint32_t kTaps = SPLASH_GDN_CONVOLUTION_TAPS, kCarried = kTaps - 1;
@@ -1014,8 +1014,8 @@ void gateMatchesPrefill(MetalBackend &backend, const GdnShape &shape, bool float
   const std::string what = std::string("gate parity vh") + std::to_string(shape.valueHeads) +
                            (float32 ? " f32 norm" : "") + (order == GdnHeadOrder::Tiled ? " tiled" : "");
   constexpr uint32_t kSharedColumn = kHeadDim - 1;
-  static_assert(7 * (kRows - 1) < kSharedColumn, "each token's own query column");
-  const auto queryColumn = [](uint32_t token) { return 7 * token; };
+  static_assert(3 * (kRows - 1) < kSharedColumn, "each token's own query column");
+  const auto queryColumn = [](uint32_t token) { return 3 * token; };
   const uint32_t keyWidth = shape.keyHeads * kHeadDim;
   const uint32_t valueWidth = shape.valueHeads * kHeadDim;
   const uint64_t stateFloats = uint64_t{valueWidth} * kHeadDim, stateBytes = stateFloats * 4;

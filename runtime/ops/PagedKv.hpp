@@ -18,7 +18,9 @@
 namespace splash::kv {
 
 // The numeric value is never stored: caches, status and logs use names.
-enum class Format : uint32_t { Int8 = 1, BFloat16 = 2, Nvfp4 = 3, Q4 = 4 };
+// Fp4Packed packs two e2m1 values a byte with a bfloat16 scale a row, which only token-major values order; it is
+// DeepSeek-V4.1's compressed KV format, not the block-16 NVFP4 that the paged attention kernels read.
+enum class Format : uint32_t { Int8 = 1, BFloat16 = 2, Nvfp4 = 3, Q4 = 4, Fp4Packed = 5 };
 
 // Every fact of a format is read from its row, never by comparing formats. An empty storage name rules out that value
 // order. A change to the stored bytes must change persistentCacheNamespace.
@@ -50,6 +52,9 @@ inline constexpr std::array kFormatFacts{
                 "e2m1_e4m3_scale_per_16_k_token_major_v_token_major", "", 1},
     FormatFacts{Format::Q4, "q4_gs32_zpf16", "q4", 4, 0, 32, "affine_int4_group32", "float16", "",
                 "q4_gs32_zpf16_k_token_major_v_dimension_major_window_bf16", 4, Format::BFloat16},
+    // Two values a byte, dimension-major ruled out: the reader of a packed row decodes its head's even pairs.
+    FormatFacts{Format::Fp4Packed, "fp4", "fp4", 4, 0, 0, "e2m1_bf16_scale", "bfloat16",
+                "fp4_e2m1_bf16_scale_k_token_major_v_token_major", ""},
 };
 
 [[nodiscard]] constexpr const FormatFacts *formatFacts(Format format) noexcept {
@@ -69,6 +74,12 @@ inline constexpr std::array kFormatFacts{
   for (const FormatFacts &facts : kFormatFacts)
     if (facts.name == name) return facts.format;
   return std::nullopt;
+}
+
+// The name the persistent cache names the bytes order by: empty for an order the format does not have.
+[[nodiscard]] constexpr std::string_view storageFormatName(Format format, bool valuesTokenMajor) noexcept {
+  const FormatFacts *facts = formatFacts(format);
+  return !facts ? "" : valuesTokenMajor ? facts->storageTokenMajor : facts->storageDimensionMajor;
 }
 
 using Formats = uint32_t;
@@ -206,6 +217,8 @@ struct Layout final {
     const FormatFacts *facts = formatFacts(format);
     return attentionLayers && kvHeads && headDimension && facts && !storageName().empty() &&
            (!facts->scaleBlock || headDimension % facts->scaleBlock == 0) &&
+           (format != Format::Fp4Packed || headDimension % 2 == 0) &&
+
            !windowTokens == !windowedLayers &&
            (attentionLayers >= 64 || !(windowedLayers >> attentionLayers)) &&
            static_cast<uint32_t>(std::popcount(windowedLayers)) < attentionLayers &&

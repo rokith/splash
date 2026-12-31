@@ -14,6 +14,16 @@ and automatic memory management.
 Splash reuses cached prefixes across requests and conversations, even under
 memory pressure.
 
+> **This fork** — [rokith/splash](https://github.com/rokith/splash), branch `feat/ds41-1.9.3` — is
+> upstream **1.9.3** with the DeepSeek-V4.1-Flash engine from
+> [HNRow/splash `feat/ds41-1.7.7`](https://github.com/HNRow/splash/tree/feat/ds41-1.7.7) merged back in:
+> native MXFP4 safetensors weights (510 GB), mHC/Engram, sparse latent attention, the DSpark block
+> draft and the vision tower, all on one Mac. Deploying it on a Mac Studio M5 Ultra 512 GB:
+> [docs/deploy-m5-ultra.md](docs/deploy-m5-ultra.md); the original branch's measurements and
+> optimization record: [docs/ds41-perf.md](docs/ds41-perf.md); what changed commit by commit and
+> how each change landed in 1.9.3: [docs/ds41-port-notes.md](docs/ds41-port-notes.md).
+
+
 ## Quick start
 
 [Download the Splash desktop app](https://github.com/incoai/splash/releases/latest/download/Splash.dmg)
@@ -109,6 +119,12 @@ This prepares local files without contacting the Hub; `--model` is the name
 reported by the API. Omit `--draft-model` to use the family's draft from the
 Hub cache, or add `--mmproj /models/mmproj-BF16.gguf` for a GGUF's vision.
 See [local model files](docs/models.md#local-model-files) for details.
+
+**DeepSeek-V4.1-Flash** (this fork) loads its native MXFP4 safetensors repository directly instead of
+a GGUF: `splash serve --model Infatoshi/DeepSeek-V4.1-Flash-1017-MXFP4-uncensored:main
+--activations auto --ple-memory 32G --cache-history-spacing 64K --max-concurrent-requests 8
+--persistent-cache`. Splash streams the 189 GiB Engram table from SSD and keeps a 32 GB row cache.
+See [deploying on M5 Ultra](docs/deploy-m5-ultra.md).
 
 ## Settings
 

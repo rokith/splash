@@ -10,6 +10,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace splash::model {
 
@@ -18,13 +19,33 @@ public:
   using std::runtime_error::runtime_error;
 };
 
+// 稀疏表在源文件中的单个连续段（用于非连续多段表，例如 ds4 布局的分层 Engram 表）。
+struct SparseRowSegment final {
+  uint64_t rows = 0;
+  uint64_t offset = 0; // 该段第 0 行相对文件起始的字节偏移
+};
+
+// Where a table's rows are in its source file.
 struct SparseRowTable final {
   std::string name;
   uint64_t rows = 0;
   uint32_t rowBytes = 0;
   uint64_t offset = 0; // of row 0, from the start of the file
+  // 可选的多段偏移描述；为空时退化为单段 [offset, offset + rows * rowBytes)。
+  std::vector<SparseRowSegment> segments = {};
+
   // Throws std::invalid_argument for no rows, rows wider than kSparseRowMaximumBytes or ids past 32 bits.
   void validate() const;
+
+  // 功能：计算指定逻辑行号在源文件中的字节偏移。
+  // 参数：id 逻辑行号（须小于 rows）。
+  // 返回值：该行在源文件中的绝对字节偏移。
+  [[nodiscard]] uint64_t rowOffset(uint32_t id) const noexcept;
+
+  // 功能：计算该表所有段在源文件中触及的最大结束偏移（用于边界校验）。
+  // 参数：无。
+  // 返回值：最大结束字节偏移。
+  [[nodiscard]] uint64_t maxEndOffset() const noexcept;
 };
 
 inline constexpr uint32_t kSparseRowMaximumBytes = 64 << 10;
@@ -43,6 +64,9 @@ public:
   [[nodiscard]] virtual uint64_t size() const = 0;
   // The spans it reads through the file cache; null when every read is uncached.
   [[nodiscard]] virtual CachedSpans *cachedSpans() noexcept { return nullptr; }
+  // 功能：返回读取器自身常驻主机内存字节数（例如常驻 Engram E8M0 缩放表），纳入 SparseRowStore 总内存预算。
+  // 返回值：常驻主机字节数（默认 0）。
+  [[nodiscard]] virtual uint64_t residentBytes() const noexcept { return 0; }
 };
 
 // Holds the source as it was opened: a new file at its path changes nothing, a write to the open file is a change.

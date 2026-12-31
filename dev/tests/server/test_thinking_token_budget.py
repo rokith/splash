@@ -281,10 +281,21 @@ class ThinkingTokenBudgetTests(unittest.TestCase):
 
     def test_messages_budget_tokens_follow_the_messages_rules(self):
         harness, runtime = self.harness(max_context=4096)
-        for budget_tokens, message in (
-            (None, "thinking.budget_tokens must be an integer of at least 1024"),
-            (1023, "thinking.budget_tokens must be an integer of at least 1024"),
-            (True, "thinking.budget_tokens must be an integer of at least 1024"),
+        message = "thinking.budget_tokens must be an integer of at least 1024"
+        # Messages' least is 1024: below it, or not an integer, is the request's error.
+        for budget_tokens in (
+            None,
+            0,
+            1,
+            10,
+            1023,
+            1024.0,
+            "1024",
+            " 512 ",
+            -1,
+            True,
+            "many",
+            1024.5,
         ):
             with self.subTest(budget_tokens=budget_tokens):
                 thinking = {"type": "enabled"}

@@ -68,6 +68,7 @@ public:
   [[nodiscard]] std::optional<StreamedTable> streamTable() const;
   [[nodiscard]] const SafetensorsCheckpoint &checkpoint() const noexcept { return planned_->checkpoint; }
   [[nodiscard]] bool float32Norms() const noexcept { return float32Norms_; }
+  using TargetImages::tableOptions;
 
 private:
   struct Planned {

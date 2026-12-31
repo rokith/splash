@@ -4,6 +4,7 @@
 #include "metal/abi/MoE.h"
 #include "model/WeightLayout.hpp"
 #include "ops/DraftSelector.hpp"
+#include "ops/LatentIndex.hpp"
 #include "ops/MoE.hpp"
 #include "ops/PagedAttention.hpp"
 #include "ops/Sampling.hpp"
@@ -111,6 +112,9 @@ void decodeStepWorkspace(uint32_t queryHeads, splash::kv::Layout layout) {
           std::vector<kv::ChunkedPrefillParams> all(kLanes, lane(others, rows));
           all.front() = lane(first, rows);
           for (uint32_t lanes = 1; lanes <= kLanes; ++lanes) {
+            // A step holds at most SPLASH_MAXIMUM_STEP_ROWS rows over its lanes (LaneRows' invariant): the lanes of
+            // 17 rows are never 64, whose step would be 1088 rows.
+            if (uint64_t{lanes} * rows > SPLASH_MAXIMUM_STEP_ROWS) break;
             const std::span<const kv::ChunkedPrefillParams> step = std::span(all).first(lanes);
             const uint32_t slots = slotsOf(lanes, cores);
             const auto fails = [&](const std::string &how) {
@@ -134,7 +138,10 @@ void decodeStepWorkspace(uint32_t queryHeads, splash::kv::Layout layout) {
         const uint32_t slots = slotsOf(lanes, cores);
         require(slots >= taken[lanes] && (lanes == 1 || slots >= slotsOf(lanes - 1, cores)),
                 "a decode step's workspace of more lanes does not hold a step of fewer");
-        if (sparse && !selected && cores <= kMacCores && slots != taken[lanes])
+        // stepSlots bounds kLaneTiles splits a lane, which only a step of kRows rows a lane (lanes * kRows within the
+        // step budget) reaches; a step of more lanes takes fewer rows, so its workspace may hold more than it takes.
+        if (sparse && !selected && cores <= kMacCores && uint64_t{lanes} * kRows <= SPLASH_MAXIMUM_STEP_ROWS &&
+            slots != taken[lanes])
           require(false, "a sparse decode step's workspace is more than its steps take: " + std::to_string(lanes) +
                              " lanes on " + std::to_string(cores) + " cores");
       }
@@ -233,7 +240,7 @@ void moe() {
                              .router = MoeRouter::SigmoidNormalized,
                              .sharedSlices = 2,
                              .sharedGate = false};
-  for (const MoeShape shape : {MoeShape{256, 8, 2, 512}, MoeShape{2048, 256, 8, 512}, kSlices}) {
+  for (const MoeShape &shape : {MoeShape{256, 8, 2, 512}, MoeShape{2048, 256, 8, 512}, kSlices}) {
     for (uint32_t rows = 1; rows <= 2048; ++rows)
       checkMoe(MoE::plan(shape, rows, {MoeExpertTile::M32}).workspace(), shape, rows, 32);
     const auto single = MoE::plan(shape, 8, {MoeExpertTile::M8}).workspace();
@@ -371,6 +378,41 @@ void sampling() {
           "SPLASH_NO_TOKEN was taken as a stop token");
 }
 
+// An indexer's pieces of a prefill tile's 256 rows, a verify's 32 and a
+// decode row, at every count of groups up to DeepSeek-V4.1-Flash's context
+// of 2^20 tokens, which its layers from the candidate layer on compress 1:1:
+// as many rows as their scores fit, and their blocks of the model's 8 groups,
+// and of 3, which do not divide the scores, in the block scratch of their
+// tile's rows. A piece of fewer of a tile's rows is no larger.
+void latentIndex() {
+  using splash::ops::LatentIndex;
+  for (const uint32_t block : {8U, 3U})
+    for (const uint32_t rows : {256U, 32U, 1U}) {
+      const uint64_t blockBytes = LatentIndex::blockBytes(block, rows);
+      for (uint32_t groups = 1; groups <= 1U << 20; ++groups) {
+        const uint64_t piece = LatentIndex::pieceRows(groups, rows), blocks = (groups + block - 1) / block;
+        const uint64_t scoreBytes = piece * groups * sizeof(float);
+        if (!piece || piece > rows || scoreBytes > LatentIndex::kScoreBytes ||
+            (piece < rows && scoreBytes + groups * sizeof(float) <= LatentIndex::kScoreBytes) ||
+            piece * blocks * sizeof(float) > blockBytes)
+          throw std::runtime_error("latent index piece of " + std::to_string(rows) + " rows of " +
+                                   std::to_string(groups) + " groups in blocks of " + std::to_string(block) +
+                                   " does not fit its scratch, or leaves rows that would");
+      }
+    }
+  // A fresh prompt of 65,793 tokens: 255 rows of 8,225 blocks a piece.
+  require(LatentIndex::pieceRows(65'793, 256) == 255 && LatentIndex::blockBytes(8, 256) >= 255 * 8'225 * 4,
+          "latent index piece past 65,536 groups changed");
+  rejects([] { (void)LatentIndex::pieceRows(0, 256); }, "invalid latent index piece",
+          "a latent index piece of no groups was sized");
+  rejects([] { (void)LatentIndex::pieceRows(1, 0); }, "invalid latent index piece",
+          "a latent index piece of no rows was sized");
+  rejects([] { (void)LatentIndex::blockBytes(0, 256); }, "invalid latent block scratch",
+          "a latent block scratch of no groups a block was sized");
+  rejects([] { (void)LatentIndex::blockBytes(8, 0); }, "invalid latent block scratch",
+          "a latent block scratch of no rows was sized");
+}
+
 } // namespace
 
 int main() {
@@ -381,6 +423,7 @@ int main() {
     blockIndexReader();
     moe();
     sampling();
+    latentIndex();
     std::cout << "operator workspace: PASS\n";
   } catch (const std::exception &error) {
     std::cerr << "operator workspace: FAIL: " << error.what() << '\n';

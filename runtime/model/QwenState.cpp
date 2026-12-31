@@ -38,12 +38,15 @@ void clear(const MetalBuffer &buffer, const char *name) {
     std::memset(writableContents(buffer, name), 0, buffer.sizeBytes());
 }
 
-// A state file slot: the first `cellBytes` of the cached cell's buffer, if any, then the context window.
+// What a state file slot holds of a state: the first `cellBytes` of the
+// buffer that holds its cached cell, unless the cell has no bytes, then its
+// context window, unless it has none (a model without a draft).
 std::vector<std::span<std::byte>> stateSpans(const MetalBuffer &cell, uint64_t cellBytes, const MetalBuffer &window) {
   std::vector<std::span<std::byte>> spans;
   if (cellBytes)
     spans.emplace_back(static_cast<std::byte *>(writableContents(cell, "state IO")), cellBytes);
-  spans.emplace_back(static_cast<std::byte *>(writableContents(window, "state IO")), window.sizeBytes());
+  if (window)
+    spans.emplace_back(static_cast<std::byte *>(writableContents(window, "state IO")), window.sizeBytes());
   return spans;
 }
 
@@ -276,15 +279,18 @@ QwenCompositeState::~QwenCompositeState() {
 QwenStateStorage::QwenStateStorage(metal::MetalBackend &backend,
                                    metal::AllocationAdmission admitAllocation,
                                    CompositeStateLayout layout,
-                                   std::shared_ptr<SlotFile> file)
+                                   std::shared_ptr<SlotFile> file,
+                                   uint32_t verifyRows)
     : backend_(backend), admitAllocation_(std::move(admitAllocation)),
-      layout_(layout),
+      layout_(layout), verifyRows_(verifyRows),
       allocations_(std::make_shared<StateAllocationTracker>()),
       pool_(std::make_shared<QwenBufferPool>()) {
   if (!admitAllocation_)
     throw std::invalid_argument("Qwen state allocation admission is required");
   if (!layout_.valid())
     throw std::invalid_argument("Qwen composite state layout is invalid");
+  if (!verifyRows_ || verifyRows_ > ExecutionLimits::maximumVerifyRows)
+    throw std::invalid_argument("Qwen verify rows are invalid");
   if (file) {
     file_ = std::move(file);
     staging_ = std::make_shared<StateStaging>();
@@ -477,8 +483,10 @@ uint64_t QwenStateStorage::bytes(BufferCounts buffers) const noexcept {
 
 std::optional<uint32_t> QwenStateStorage::statesToActivate() const noexcept {
   const BufferCounts lacked = beyond(kLaneBuffers, idle());
-  // Cells of no bytes are never pooled.
-  if (lacked.rings || (lacked.cells && !emptyCell_))
+  // A lane takes no cell of the pool's when its cells have no bytes. No
+  // cached state holds draft rings; a model without a draft has rings of no
+  // bytes, which take nothing.
+  if ((lacked.rings && layout_.draft.ringBytes()) || (lacked.cells && !emptyCell_))
     return std::nullopt;
   return lacked.windows;
 }
@@ -509,7 +517,7 @@ void QwenStateStorage::swapParity(uint32_t index) {
 void QwenStateStorage::swapDecodeParity(uint32_t index, uint32_t path) {
   Lane &current = lane(index);
   requireAssigned(current);
-  if (!(path & 1) || path >> ExecutionLimits::targetVerifyRows)
+  if (!(path & 1) || uint64_t{path} >> verifyRows_)
     throw std::invalid_argument("a decode step accepts a path of its rows from its anchor's");
   current.metadata.activeParity ^= 1;
   current.metadata.pendingPath = path;
@@ -645,9 +653,11 @@ QwenStateStorage::snapshotToDisk(uint32_t index, std::function<void()> completio
         const GdnParityBuffers cached = cachedCellBuffers(backend_, staging_->buffer, layout_.target);
         code(true, current(index), cached);
         roundToCodes(current(index), cached);
+        // A model without a draft keeps no window.
         const MetalBuffer &from = window(index);
-        std::memcpy(staged.data() + layout_.target.cachedCellBytes(), writableContents(from, "context window"),
-                    from.sizeBytes());
+        if (from)
+          std::memcpy(staged.data() + layout_.target.cachedCellBytes(), writableContents(from, "context window"),
+                      from.sizeBytes());
       },
       layout_, source.metadata.lengths, std::move(completion));
 }

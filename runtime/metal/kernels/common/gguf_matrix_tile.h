@@ -92,8 +92,10 @@ inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w
     for (ushort f = 0; f < batch; ++f) {
       fold(fi + f, [&](auto write) __attribute__((always_inline)) {
 #pragma unroll
-        for (ushort e = 0; e < 16; ++e) {
-          const uint2 offset = MatmulLaneQuads::offset(e, kMatrixRuns);
+        // An eight-row tile's lanes hold one row half (eight elements), a sixteen-row tile's two.
+        for (ushort e = 0; e < (Rows == 8 ? 8 : 16); ++e) {
+          const uint2 offset = Rows == 8 ? uint2(uint(e) / 4 * MatmulLaneQuads::Stride + e % 4, 0)
+                                         : MatmulLaneQuads::offset(e, kMatrixRuns);
           if (offset.y >= height) continue;  // the padded half of an eight-row tile
           write(uint(coord.y + offset.y), uint(coord.x + offset.x), float(sums[f * 16 + e]));
         }

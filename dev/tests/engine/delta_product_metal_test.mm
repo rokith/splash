@@ -29,7 +29,7 @@ using splash::metal::MetalBackend;
 using splash::metal::MetalBuffer;
 
 constexpr uint32_t kKey = DELTA_PRODUCT_KEY, kValue = DELTA_PRODUCT_VALUE, kUpdates = DELTA_PRODUCT_UPDATES;
-constexpr uint32_t kTaps = SPLASH_GDN_CONVOLUTION_TAPS, kCarried = kTaps - 1, kRows = SPLASH_TARGET_VERIFY_ROWS;
+constexpr uint32_t kTaps = SPLASH_GDN_CONVOLUTION_TAPS, kCarried = kTaps - 1, kRows = SPLASH_QWEN_VERIFY_ROWS;
 constexpr uint32_t kTokens = 333, kLayers = 2;
 constexpr auto kAlus = MatmulLanes::Pairs, kAccelerators = MatmulLanes::Quads;
 constexpr auto kWide = GdnStateFormat::Float32, kNarrow = GdnStateFormat::BFloat16;

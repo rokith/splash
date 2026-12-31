@@ -1,5 +1,6 @@
 #include "model/VisionLoader.hpp"
 #include "metal/abi/Vision.h"
+#include "model/DeepSeek41Vision.hpp"
 #include "model/GgufFile.hpp"
 #include "model/InklingVision.hpp"
 #include "model/MuseGlimmerVision.hpp"
@@ -111,6 +112,11 @@ void bindMmproj(const GgufFile &gguf, const ops::VisionLayout &layout, Plan &pla
   vision::bindPlannedSections(gguf, kQwenVisionFormats, plan);
 }
 
+// DeepSeek-V4.1's reader resolves its own image sections, so the plan is not passed on.
+ops::VisionWeights readDeepSeek41Tower(WeightFile &file, const ops::VisionLayout &layout, const Plan &) {
+  return readDeepSeek41Vision(file, layout);
+}
+
 // How a tower's image is laid out, bound to either kind of source and read back.
 struct TowerImage {
   Plan (*plan)(const ops::VisionLayout &);
@@ -125,8 +131,11 @@ const TowerImage &towerImage(const ops::VisionLayout &layout) {
   static constexpr TowerImage kMuseGlimmer{museGlimmerVisionPlan, bindMuseGlimmerCheckpoint,
                                            bindMuseGlimmerMmproj, readMuseGlimmerVision};
   static constexpr TowerImage kPixtral{pixtralVisionPlan, bindPixtralCheckpoint, bindPixtralMmproj, readPixtralVision};
+  static constexpr TowerImage kDeepSeek41{deepSeek41VisionPlan, bindDeepSeek41VisionCheckpoint,
+                                           bindDeepSeek41VisionMmproj, readDeepSeek41Tower};
   if (layout.tower == ops::VisionTower::MuseGlimmer) return kMuseGlimmer;
   if (layout.tower == ops::VisionTower::Pixtral) return kPixtral;
+  if (layout.tower == ops::VisionTower::DeepSeek41) return kDeepSeek41;
   return layout.tower == ops::VisionTower::Inkling ? kInkling : kQwen;
 }
 

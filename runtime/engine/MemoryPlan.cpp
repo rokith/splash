@@ -277,7 +277,6 @@ std::optional<std::string> ModelMemoryProfile::validationError() const {
   if (spill.enabled && !targetKvLayout.spillable()) return "spill_plan_needs_a_spillable_layout";
   if (!ops::validFormat(stateFormat)) return "invalid_state_format";
   if (!footprint.targetWeightsBytes) return "target_weight_bytes_required";
-  if (!footprint.draftWeightsBytes) return "draft_weight_bytes_required";
   if (!footprint.runtime.laneStatePlannedAllocatedBytes) {
     return "lane_state_bytes_required";
   }
@@ -383,13 +382,13 @@ uint64_t EngineMemoryPlan::residentTokensBeside(uint64_t besideBytes, bool lone)
                                            beside + besideBytes);
   const uint64_t held = kvPagesHeld(layout, oneRequestKvBytes(breakdown_, model_.spill), room, floorBlocks);
   return saturatingSubtract(uint64_t{kv::kPageTokens} * kvPageBlocks(layout, held, floorBlocks),
-                            model::ExecutionLimits::speculativeScratchTokens);
+                            model_.verifyRows - 1);
 }
 
 uint64_t EngineMemoryPlan::residentRequestBytes(uint32_t tokens) const noexcept {
   const kv::Layout &layout = model_.targetKvLayout;
   const uint32_t floorBlocks = kvWindowFloorBlocks(layout, model_.commandPages);
-  const uint64_t blocks = kv::pagesOf(tokens + model::ExecutionLimits::speculativeScratchTokens);
+  const uint64_t blocks = kv::pagesOf(tokens + model_.verifyRows - 1);
   return breakdown_.laneStateBytes + kvPagesCost(layout, kvBlockPages(layout, blocks, floorBlocks), floorBlocks);
 }
 
@@ -419,7 +418,7 @@ uint32_t EngineMemoryPlan::noteConcurrentRequests(uint32_t servedTokens) noexcep
     uint64_t low = 0, high = std::min(model_.maximumContextTokens, spill.diskTokens);
     while (low < high) {
       const uint64_t middle = high - (high - low) / 2;
-      if (spilledBytes(middle + model::ExecutionLimits::speculativeScratchTokens) <= room)
+      if (spilledBytes(middle + model_.verifyRows - 1) <= room)
         low = middle;
       else
         high = middle - 1;
@@ -432,8 +431,7 @@ uint32_t EngineMemoryPlan::noteConcurrentRequests(uint32_t servedTokens) noexcep
     const uint32_t tokens = kTypicalContextTokens[i];
     const uint64_t resident = residentRequestBytes(tokens);
     const uint64_t spilled = spill.enabled && tokens > uint64_t{spill.densePages} * kv::kPageTokens
-                                 ? budget.laneStateBytes +
-                                       spilledBytes(tokens + model::ExecutionLimits::speculativeScratchTokens)
+                                 ? budget.laneStateBytes + spilledBytes(tokens + model_.verifyRows - 1)
                                  : resident;
     uint32_t fit = 0;
     for (uint64_t beside = 0; tokens <= servedTokens && fit < budget.maximumBatchWidth; ++fit) {
@@ -580,7 +578,7 @@ evaluateEngineMemoryPlan(const DeviceCapabilities &device,
       .window = model.maximumContextTokens,
       .resident = static_cast<uint32_t>(std::min<uint64_t>(
           std::min(model.maximumContextTokens, cap),
-          saturatingSubtract(breakdown.kvCapacityTokens, model::ExecutionLimits::speculativeScratchTokens))),
+          saturatingSubtract(breakdown.kvCapacityTokens, model.verifyRows - 1))),
       .spilled = std::min(spill.memoryTokens, cap),
       .disk = spill.diskTokens,
       .asked = model.requestedContextTokens};

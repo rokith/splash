@@ -75,6 +75,12 @@ inline constexpr uint32_t gguf_prefill_most_whole_groups(uint32_t rows) {
 #define GGUF_PREFILL_SHARED_STEP 64u
 #define GGUF_PREFILL_SHARED_ROWS (GGUF_PREFILL_SHARED_SIMDGROUP_ROWS * GGUF_PREFILL_SHARED_SIMDGROUPS)
 #define GGUF_PREFILL_SHARED_THREADS (GGUF_PREFILL_SHARED_SIMDGROUPS * 32u)
+// feat/ds41-1.7.7 named the shared prefill geometry without the SHARED_ prefix; the ported code still does.
+#define GGUF_PREFILL_ROWS GGUF_PREFILL_SHARED_ROWS
+#define GGUF_PREFILL_SIMDGROUP_ROWS GGUF_PREFILL_SHARED_SIMDGROUP_ROWS
+#define GGUF_PREFILL_SIMDGROUPS GGUF_PREFILL_SHARED_SIMDGROUPS
+#define GGUF_PREFILL_STEP GGUF_PREFILL_SHARED_STEP
+#define GGUF_PREFILL_THREADS GGUF_PREFILL_SHARED_THREADS
 // Apple9 register tile: four simdgroups of GGUF_REGISTER_COLUMNS columns.
 #define GGUF_REGISTER_COLUMNS 16u
 #define GGUF_REGISTER_THREADS (GGUF_TILE_COLUMNS / GGUF_REGISTER_COLUMNS * 32u)
@@ -174,6 +180,31 @@ struct GgufPrefillMixParams {
   uint32_t walk;
 };
 static_assert(sizeof(GgufPrefillMixParams) == 32, "GGUF prefill mix parameters are 32 bytes on both sides");
+// 多分组独立线性投影融合预填充参数（供 DeepSeek-V4.1 attn.wo_a 8 组单次派发并直写拼装输出 s.joined）。
+// HNRow ds41-1.7.7 新增：8 组 attn.wo_a 一次派发，直写 s.joined。
+struct GgufGroupedPrefillParams {
+  uint32_t input_size;        // 单组输入维 K
+  uint32_t rows;              // 有效行数
+  uint32_t in_group_stride;   // 每组输入跨距（元素数：groupRowStride * K）
+  uint32_t group_output_size; // 单组输出列数 N_g
+  uint32_t out_stride;        // 拼装输出行步幅（groups * N_g）
+  uint32_t groups;            // 分组数
+};
+static_assert(sizeof(GgufGroupedPrefillParams) == 24, "GGUF grouped prefill parameters are 24 bytes on both sides");
+// 多分组独立线性投影融合解码参数（供 gguf_column_grouped 与 gguf_matrix_grouped_m* 单次派发 8 组并直写拼装输出）。
+struct GgufGroupedDecodeParams {
+  uint32_t rows;              // 有效行数
+  uint32_t input_size;        // 单组输入维 K
+  uint32_t in_group_stride;   // 每组输入跨距（元素数：groupRowStride * K）
+  uint32_t group_output_size; // 单组输出列数 N_g
+  uint32_t out_stride;        // 拼装输出行步幅（groups * N_g）
+  uint32_t format;            // 共用权重格式 GGUF_FMT_*
+  uint32_t splits;            // K 切分数
+  uint32_t groups;            // 分组数
+  uint32_t row_groups;        // 行组数（1 或 2）
+};
+static_assert(sizeof(GgufGroupedDecodeParams) == 36, "GGUF grouped decode parameters are 36 bytes on both sides");
+
 
 // Int8 prefill tile. A simdgroup's tile is GGUF_PREFILL_INT8_ROWS rows by 32 columns; weight codes multiply in int8,
 // and each group's affine correction is folded in fp32.

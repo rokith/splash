@@ -161,7 +161,9 @@ PreparedInput DeltaProduct::addDecode(metal::CommandGraph &graph, const DeltaPro
   for (uint32_t lane = 0; lane < lanes; ++lane) {
     const uint32_t path = buffers.pendingPaths[lane];
     // A pending path starts with a step's anchor.
-    if ((path && !(path & 1)) || path >> SPLASH_TARGET_VERIFY_ROWS)
+    // The tape holds SPLASH_QWEN_VERIFY_ROWS rows, which a 32-bit path covers exactly: shift the
+    // 64-bit copy so the check stays well defined when the tape is the width of the path.
+    if ((path && !(path & 1)) || (uint64_t{path} >> SPLASH_QWEN_VERIFY_ROWS))
       throw std::invalid_argument("invalid delta product decode tape");
     params.pending_path[lane] = path;
   }
@@ -193,7 +195,7 @@ void DeltaProduct::addFold(metal::CommandGraph &graph, const GdnFoldBuffers &buf
                            bool codes) {
   requireShape(shape);
   const uint64_t cached = cachedShape(shape, state.format, codes).codesLayerBytes;
-  if (!layers || !rows || rows > SPLASH_TARGET_VERIFY_ROWS || !state.valid() || codesLayerBytes < cached)
+  if (!layers || !rows || rows > SPLASH_QWEN_VERIFY_ROWS || !state.valid() || codesLayerBytes < cached)
     throw std::invalid_argument("invalid delta product fold geometry");
   requireBytes(buffers.tape, layers * tapeLayerBytes(shape), "delta product tape");
   requireBytes(buffers.retainedRows, sizeof(uint32_t), "delta product retained rows");

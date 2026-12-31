@@ -45,6 +45,9 @@ struct StreamedMemoryInputs final {
   // The pages of a prefill group's rows.
   uint32_t groupPages = 0;
   uint32_t lanes = model::ExecutionLimits::defaultLanes;
+  // 每 lane 一轮最多验证的行数（ModelCapabilities::verifyRows）：KV 在上下文之后
+  // 为一个解码周期留出 verifyRows - 1 个推测行。
+  uint32_t verifyRows = model::ExecutionLimits::targetVerifyRows;
 };
 
 // The share of its slots that an automatic expert store keeps however short memory is, where nothing is lent to it.

@@ -7,7 +7,7 @@ inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
                            device uchar *tape, device const uint *retained_rows,
                            constant GDNFoldParams &params, uint2 group,
                            uint lane, uint simd_group,
-                           threadgroup GdnPendingShared<HeadDim, SPLASH_TARGET_VERIFY_ROWS> &pending) {
+                           threadgroup GdnPendingShared<HeadDim, SPLASH_QWEN_VERIFY_ROWS> &pending) {
   constexpr uint HeadsPerKey = ValueHeads / KeyHeads;
   constexpr uint KeyWidth = KeyHeads * HeadDim;
   constexpr uint KvWidth = KeyWidth + ValueHeads * HeadDim;
@@ -19,7 +19,7 @@ inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
   const GdnTape step = gdn_tape<KeyHeads, ValueHeads, HeadDim, ConvDim>(
       tape, ulong(layer) * gdn_tape_layer_bytes(ConvDim, KvWidth, ValueHeads));
   for (uint token = simd_group; token < rows; token += kDecodeSimdgroups)
-    gdn_load_pending<KeyHeads, ValueHeads, HeadDim, SPLASH_TARGET_VERIFY_ROWS>(
+    gdn_load_pending<KeyHeads, ValueHeads, HeadDim, SPLASH_QWEN_VERIFY_ROWS>(
         step, pending, token, splash_path_row(path, token), value_head, lane);
   // The q and k channels go with the first of the key head's value heads.
   if (simd_group < SPLASH_GDN_CONVOLUTION_TAPS - 1) {
@@ -66,11 +66,30 @@ inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
   }
 }
 
+// The wide (_r16) entries hold SPLASH_QWEN_VERIFY_ROWS rows, not the whole family's
+// SPLASH_TARGET_VERIFY_ROWS, which DeepSeek-V4.1 raised to 32: a GDN tape holds
+// SPLASH_QWEN_VERIFY_ROWS rows (metal/abi/GDN.h) and the threadgroups of a decode
+// kernel are laid out for them (source: HNRow ds41-1.7.7; GDN_DECODE_STATES in
+// common/gdn_decode.h sizes _r16 by SPLASH_TARGET_VERIFY_ROWS). The narrow entries
+// hold SPLASH_GDN_NARROW_ROWS, as before.
 #define GDN_DECODE_ENTRY(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, W) \
-  GDN_DECODE_STATES(GDN_DECODE_KERNEL, Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, kDecodeSimdgroups, W)
+  GDN_DECODE_KERNEL(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, SPLASH_GDN_NARROW_ROWS, W, float, \
+                     kDecodeSimdgroups) \
+  GDN_DECODE_KERNEL(Name##_bf16_state, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, SPLASH_GDN_NARROW_ROWS, \
+                     W, bfloat, kDecodeSimdgroups) \
+  GDN_DECODE_KERNEL(Name##_r16, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, SPLASH_QWEN_VERIFY_ROWS, W, \
+                     float, kDecodeSimdgroups) \
+  GDN_DECODE_KERNEL(Name##_bf16_state_r16, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, \
+                     SPLASH_QWEN_VERIFY_ROWS, W, bfloat, kDecodeSimdgroups)
 #define GDN_DECODE_TABLE_ENTRY(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Layout, W) \
-  GDN_DECODE_STATES(GDN_DECODE_TABLE_KERNEL, Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, \
-                    kDecodeSimdgroups, Layout, W)
+  GDN_DECODE_TABLE_KERNEL(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, SPLASH_GDN_NARROW_ROWS, Layout, \
+                           W, float, kDecodeSimdgroups) \
+  GDN_DECODE_TABLE_KERNEL(Name##_bf16_state, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, \
+                           SPLASH_GDN_NARROW_ROWS, Layout, W, bfloat, kDecodeSimdgroups) \
+  GDN_DECODE_TABLE_KERNEL(Name##_r16, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, SPLASH_QWEN_VERIFY_ROWS, \
+                           Layout, W, float, kDecodeSimdgroups) \
+  GDN_DECODE_TABLE_KERNEL(Name##_bf16_state_r16, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, \
+                           SPLASH_QWEN_VERIFY_ROWS, Layout, W, bfloat, kDecodeSimdgroups)
 GDN_DECODE_SHAPES(GDN_DECODE_ENTRY, GDN_DECODE_TABLE_ENTRY)
 
 // Reads no packed rows, so shapes of one head layout share it.
@@ -78,7 +97,7 @@ GDN_DECODE_SHAPES(GDN_DECODE_ENTRY, GDN_DECODE_TABLE_ENTRY)
   kernel void Name(device const uchar *state [[buffer(0)]], device uchar *fold [[buffer(1)]], \
       device uchar *tape [[buffer(2)]], device const uint *retained_rows [[buffer(3)]], \
       constant GDNFoldParams &params [[buffer(4)]], GDN_DECODE_THREADS) { \
-    threadgroup GdnPendingShared<HeadDim, SPLASH_TARGET_VERIFY_ROWS> pending; \
+    threadgroup GdnPendingShared<HeadDim, SPLASH_QWEN_VERIFY_ROWS> pending; \
     gdn_fold_phase<KeyHeads, ValueHeads, HeadDim, ConvDim, State, Exact>( \
         state, fold, tape, retained_rows, params, group, lane, simd_group, pending); \
   }

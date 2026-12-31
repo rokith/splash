@@ -280,6 +280,8 @@ void packedLanes(MetalBackend &backend, const PackedChains &chains) {
 void treeAcceptance(MetalBackend &backend, uint32_t rows) {
   using splash::ops::LaneRows;
   using splash::ops::TreeRow;
+  // decode_accept_tree 的 path[] 按 SPLASH_TARGET_VERIFY_ROWS 开，合并后该常量为 32（DeepSeek-V4.1 的宽
+  // Copy Draft），因此树的深度上限取 TARGET 而不是 QWEN 的 16；树形 acceptance 与 Qwen 的 16 行无关。
   constexpr uint32_t kMostRows = SPLASH_TARGET_VERIFY_ROWS;
   require(rows <= kMostRows, "a tree of more rows than a verify block");
   std::mt19937 random(0x74726565);

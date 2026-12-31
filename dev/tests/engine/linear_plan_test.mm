@@ -1560,7 +1560,7 @@ void ggufProjectionMatrix(metal::MetalBackend &backend) {
                                        segmentPlanes(backend, GGUF_FMT_Q4K, 768, 17408, 4096),
                                        segmentPlanes(backend, GGUF_FMT_Q4K, 256, 17408, 4864)}});
   for (const auto &[tile, kernel] : {std::pair{LinearTile::GgufStaged, std::string("gguf_decode_fused_s1")},
-                                     {LinearTile::GgufRegister, "gguf_decode_sg_fused_l1"}}) {
+                                     {LinearTile::GgufRegister, "gguf_decode_sg_fused_specialized_l1"}}) {
     const LinearPlan each = Linear::plan({{5120, 17408}, 8}, {.tile = tile}, FloatOutput::BFloat16);
     metal::CommandGraph graph;
     (void)linear.add(graph, bound(each), mixed, each);

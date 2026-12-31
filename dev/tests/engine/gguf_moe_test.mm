@@ -92,6 +92,10 @@ using splash::test::checkedLanes;
 #define GGUF_MOE_GATE_SOFTCAP 0
 #define GGUF_MOE_UP_SOFTCAP 0
 #endif
+#ifndef GGUF_MOE_ROUTE_SCALE
+#define GGUF_MOE_ROUTE_SCALE 1.0f
+#define GGUF_MOE_SWIGLU_LIMIT 0.0f
+#endif
 #ifndef GGUF_MOE_ACTIVATION
 #define GGUF_MOE_ACTIVATION SwiGlu
 #endif
@@ -106,6 +110,8 @@ constexpr MoeShape kShape{.hiddenSize = kHidden,
                           .expertsPerToken = kTopK,
                           .expertIntermediateSize = kIntermediate,
                           .router = splash::ops::MoeRouter::GGUF_MOE_ROUTER,
+                          .routeScale = GGUF_MOE_ROUTE_SCALE,
+                          .swigluLimit = GGUF_MOE_SWIGLU_LIMIT,
                           .sharedSlices = kSharedSlices,
                           .sharedGate = GGUF_MOE_SHARED_GATE,
                           .selectionBias = GGUF_MOE_SELECTION_BIAS,
@@ -114,6 +120,7 @@ constexpr MoeShape kShape{.hiddenSize = kHidden,
                           .upSoftcap = GGUF_MOE_UP_SOFTCAP,
                           .activation = splash::ops::ExpertActivation::GGUF_MOE_ACTIVATION};
 static_assert(kShape.valid(), "the test's routing is compiled");
+constexpr bool kBiasedRouter = kShape.router == splash::ops::MoeRouter::SqrtSoftplusNormalized;
 // ops::MoePlan refuses 16-row passes of other routings.
 constexpr bool kOqhTiles = kSharedSlices == 1;
 // Neither a power of two, the floor of other slots than an elastic chunk, and the last chunk holds fewer.
@@ -133,6 +140,10 @@ void require(bool condition, const std::string &message) {
 }
 
 double silu(double value) { return value / (1.0 + std::exp(-value)); }
+// A SqrtSoftplusNormalized router's weight of a score.
+double sqrtSoftplus(double value) {
+  return std::sqrt(std::max(value, 0.0) + std::log1p(std::exp(-std::fabs(value))));
+}
 // Where silu' = 0.
 constexpr double kSiluArgmin = -1.2784645427610738;
 // The up factor u or c tanh(u / c), times the gate factor silu(g) or c tanh(g / c) sigmoid(g), least at kGateArgmin.
@@ -700,7 +711,8 @@ std::vector<ComputeDispatch> fullGridsTwoPasses(const CommandGraph &graph, const
       pass.buffers.push_back({9, dispatch.buffers[11].buffer});
       const MoeGgufExpertParams &params = passes.emplace_back(MoeGgufExpertParams{
           both.input_size, both.output_size, both.experts, up ? both.up_routed_format : both.gate_routed_format,
-          up ? both.up_shared_format : both.gate_shared_format, both.floor_slots, both.chunk_slots, both.tiles});
+          up ? both.up_shared_format : both.gate_shared_format, both.floor_slots, both.chunk_slots, both.tiles,
+          both.swiglu_limit, both.routed_slot_bytes});
       pass.bytes[0] = {10, &params, sizeof(params)};
       pass.constants = {params.routed_format, params.shared_format};
       pass.addresses.index = 11;
@@ -968,6 +980,10 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
       bound[e] = floatBound(d, routerInputs, plan.configuration().router.tile);
       key[e] = kShape.selectionBias ? sigmoid(score[e]) + m.bias[e] : score[e];
       keyBound[e] = kShape.selectionBias ? bound[e] / 4 + std::ldexp(1.0, -22) : bound[e];
+      if (kBiasedRouter) {
+        key[e] = sqrtSoftplus(score[e]) + m.selectionBias.row(0)[e];
+        keyBound[e] = sqrtSoftplus(score[e] + bound[e]) - sqrtSoftplus(score[e] - bound[e]) + 1e-7;
+      }
     }
     std::array<uint32_t, kExperts> order;
     std::iota(order.begin(), order.end(), 0u);
@@ -992,7 +1008,7 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
       scoreError = std::max(scoreError, bound[routed(rank)]);
     }
     for (uint32_t rank = 0; rank < kTopK; ++rank) {
-      const double want = weight(rank) / denominator * kShape.routedScale;
+      const double want = weight(rank) / denominator * kShape.routedScale * kShape.routeScale;
       require(std::fabs(routing[r * kRoutes + rank] - want) <= want * (2 * scoreError + std::ldexp(1.0, -18)),
               label + ": routing weight of row " + std::to_string(r) + " differs from the fp64 router's");
     }
@@ -1603,6 +1619,12 @@ int routingLoads(MetalBackend &backend) {
     m.router.values[uint64_t{e} * kHidden + column(e)] = 4.0f * sign(e);
   m.router.segment = floatSegment(backend, m.router.values, kExperts, kHidden);
   m.weights.router = m.router.segment;
+  if (kBiasedRouter) {
+    // The loads rank the experts by their scores alone.
+    m.selectionBias.values.assign(kExperts, 0.0f);
+    m.selectionBias.segment = floatSegment(backend, m.selectionBias.values, 1, kExperts);
+    m.weights.selectionBias = m.selectionBias.segment.plane0;
+  }
   const std::string formats = formatNames(m);
   int failures = 0;
   for (const Load load : {Load::Concentrated, Load::Skewed}) {

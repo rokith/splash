@@ -646,10 +646,12 @@ private:
   [[nodiscard]] Prepared refuse(std::span<const Denied> denied, const PlanContext &plan);
   // How far a running lane's growth may reclaim. The lane that yields first takes nothing in use.
   [[nodiscard]] ReclaimClass growthClass(const Request &active) const;
-  // A prefill command's KV first reaches only its first state boundary; the rest follows once that state has buffers.
-  [[nodiscard]] static uint64_t workEndOf(const Request &active, const BatchItem &scheduled,
-                                          bool prefill) noexcept;
-  // Beside a lane of the same command that ended, gives that command up instead of suspending.
+  // The KV a lane's command takes before it runs: its tokens and its verify rows. A prefill command's KV
+  // reaches its first state boundary first; what lies past it follows once that state has its buffers.
+  [[nodiscard]] uint64_t workEndOf(const Request &active, const BatchItem &scheduled,
+                                   bool prefill) const noexcept;
+  // Beside a lane of its command that ended, a lane gives that command up in
+  // place of its suspension; the next tick plans again either way.
   [[nodiscard]] Prepared yieldLane(Request &lane, uint64_t workEnd,
                                    metal::AllocationFailure failure, double nowMilliseconds);
   // Takes the lane and its memory back; on resume the request replays its history from the cache.
@@ -699,9 +701,13 @@ private:
   [[nodiscard]] static LaneEnd deadlineEnd();
   [[nodiscard]] std::string memoryShortfall(const Request &request,
                                             const std::optional<ResidentRoom> &room = {}) const;
-  // The longest prompt that this much KV holds for a lone lane with its first output token.
-  [[nodiscard]] static uint32_t promptTokensHeld(uint64_t kvTokens) noexcept;
-  // Refuses a Resident start whose images and prompt cannot fit even alone, before it reclaims every cached prefix.
+  // The most prompt tokens KV of `kvTokens` holds a lane alone, with its
+  // first output token: a lane of T tokens takes the KV of T + verifyRows - 1
+  // at its last step (workEndOf; CommandLimits::verifyRows).
+  [[nodiscard]] uint32_t promptTokensHeld(uint64_t kvTokens) const noexcept;
+  // Whether a Resident start's images fit beside its prompt's KV in what a
+  // lone request may take (EngineConfig::residentTokensBeside): refused before
+  // it reclaims every cached prefix when they cannot fit even alone.
   [[nodiscard]] std::optional<LaneEnd> imagesRefusal(const Request &request, uint32_t restoredTokens) const;
   // Reserves room for the pixels received and those still due; false when that ended the request.
   [[nodiscard]] bool reservePixels(Request &request, uint64_t bytes);

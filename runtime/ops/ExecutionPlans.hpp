@@ -84,6 +84,10 @@ public:
   [[nodiscard]] bool indexerCodes(uint32_t rows, uint64_t blocks) const noexcept;
   [[nodiscard]] MoePlan moe(MoeShape shape, uint32_t routerFormat, uint32_t rows,
                             StepKind step) const;
+  // 功能：为多预填充块合并（最多 kMaximumGroupedMoeRows 行）生成 MoE 执行计划。
+  // 参数：shape MoE 形状；routerFormat 路由器权重格式；rows 合并总行数。
+  // 返回值：针对合并行数选择瓦片与精度路径的 MoePlan。
+  [[nodiscard]] MoePlan groupedMoe(MoeShape shape, uint32_t routerFormat, uint32_t rows) const;
 
   // One prompt sequence's partials, and a decode step's of up to `lanes` lanes.
   [[nodiscard]] AttentionWorkspace sequenceAttentionWorkspace(uint32_t queryHeads, kv::Layout layout) const;

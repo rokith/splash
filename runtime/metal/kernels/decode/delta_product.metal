@@ -6,7 +6,7 @@
 #include "metal/kernels/common/sgmatrix.h"
 #include "metal/kernels/common/state_codec.h"
 
-constant constexpr uint kRows = SPLASH_TARGET_VERIFY_ROWS, kSimdgroups = SPLASH_GDN_DECODE_SIMDGROUPS;
+constant constexpr uint kRows = SPLASH_QWEN_VERIFY_ROWS, kSimdgroups = SPLASH_GDN_DECODE_SIMDGROUPS;
 constant constexpr uint kThreads = 32 * kSimdgroups;
 static_assert(kSimdgroups * 8 == kValue, "the simdgroups hold a head's state rows, eight each");
 

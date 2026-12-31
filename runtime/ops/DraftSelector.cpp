@@ -1,5 +1,6 @@
 #include "ops/DraftSelector.hpp"
 
+#include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Sampling.h"
 #include "ops/BufferExtent.hpp"
 
@@ -9,6 +10,12 @@
 #include <limits>
 #include <numeric>
 #include <stdexcept>
+
+// 1.9.3's abi/ExecutionGeometry.h defines this; ds41's revision dropped it while the selector still takes at most a
+// draft's long query's rows less its own. Keep the derivation for the merge until the ABI settles.
+#ifndef SPLASH_DRAFT_MOST_PROPOSAL_TOKENS
+#define SPLASH_DRAFT_MOST_PROPOSAL_TOKENS (SPLASH_DRAFT_LONG_QUERY_ROWS - 1u)
+#endif
 
 namespace splash::ops {
 namespace {
@@ -186,10 +193,15 @@ void DraftSelector::addVerifyRows(metal::CommandGraph &graph, const DraftSelecto
   requireBytes(buffers.inputTokens, uint64_t{step.rows} * sizeof(uint32_t), "verify input token");
   requireBytes(buffers.treeRows, uint64_t{step.rows} * sizeof(TreeRow), "verify tree row");
   requireBytes(buffers.laneRows, uint64_t{step.lanes} * sizeof(LaneRows), "verify lane rows");
+  // 一个线程组至多 1024 线程：64 路 × SPLASH_TARGET_VERIFY_ROWS(32) 的格数是 2048，内核按线程组步长
+  // 循环覆盖全部 (lane, row) 格与树外的补行，故这里只给一个线程组。
+  constexpr uint32_t kMostThreads = 1024;
+  const uint32_t cells = uint32_t{params.lanes} * SPLASH_TARGET_VERIFY_ROWS;
+  const uint32_t threads = cells > kMostThreads ? kMostThreads : cells;
   graph.add("draft_verify_rows",
             {buffers.treeTokens, buffers.trees, buffers.treeScores, buffers.treeSizes, buffers.inputTokens,
              buffers.treeRows, buffers.laneRows},
-            params, {1, 1, 1}, {treeRows, 1, 1});
+            params, {1, 1, 1}, {threads, 1, 1});
 }
 
 } // namespace splash::ops

@@ -4,11 +4,13 @@
 #include "metal/abi/Gguf.h"
 #include "metal/abi/MoE.h"
 #include "metal/abi/TrellisMoe.h"
+#include "metal/abi/QuantFormat.h"
 #include "ops/BufferExtent.hpp"
 #include "ops/Trellis.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -180,6 +182,7 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
   const std::string slices(compiledRouting(shape).slicesSuffix);
   const auto [gateUpGrid, downGrid, planes] = passTiles(scratch, weights, range);
   const uint32_t floorSlots = weights.chunks.floorSlots(), chunkSlots = weights.chunks.chunkSlots();
+  const uint32_t slotBytes = weights.chunks.slotBytes();
   const uint32_t hidden = shape.hiddenSize;
   const uint32_t intermediate = shape.expertIntermediateSize;
   // A block without a shared expert still binds buffers for its planes: the slot table stands in.
@@ -196,13 +199,13 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
   const MoeGgufGateUpParams gateUpParams{hidden, intermediate, shape.experts, gate.routed.formatId,
                                          gate.shared.formatId, up.routed.formatId, up.shared.formatId,
                                          floorSlots, chunkSlots, range, plan.readsInPlace() ? plan.rows() : 0,
-                                         shape.routesPerToken()};
+                                         shape.routesPerToken(), shape.swigluLimit, slotBytes};
   // An ungated block's, instead.
   const MoeGgufUpParams upParams{{hidden, intermediate, shape.experts, up.routed.formatId, up.routed.formatId,
-                                  floorSlots, chunkSlots, range},
+                                  floorSlots, chunkSlots, range, shape.swigluLimit, slotBytes},
                                  shape.routesPerToken()};
   const MoeGgufExpertParams downParams{intermediate, hidden, shape.experts, down.routed.formatId,
-                                       down.shared.formatId, floorSlots, chunkSlots, range};
+                                       down.shared.formatId, floorSlots, chunkSlots, range, shape.swigluLimit, slotBytes};
   const std::array<uint32_t, 4> gateUpFormats =
       passFormats<4>({gate.routed.formatId, gate.shared.formatId, up.routed.formatId, up.shared.formatId});
   const std::array<uint32_t, 2> downFormats = passFormats<2>({down.routed.formatId, down.shared.formatId});
@@ -489,7 +492,7 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   if (lanes) requireBytes(buffers.laneRows, uint64_t{lanes} * sizeof(SplashLaneRows), "MoE lane rows");
   MoE::addRoutes(graph, routerInput, weights.router, weights.sharedScalarGate, weights.selectionBias,
                  scratch.groupedInput, scratch.selectedExperts, scratch.routingWeights, rows, shape,
-                 plan.configuration().router);
+                 plan.configuration().router, weights.visualSelectionBias, buffers.visualMask);
   // The grouping writes the passes' grids too, of live tiles alone: threadgroups that return at once still cost time.
   // It puts a streamed block's absent experts last and copies the slot table into expertSlots.
   metal::BufferList grouping{scratch.selectedExperts, scratch.tileDescriptors, scratch.tileCount, scratch.groupedRoutes,
@@ -564,15 +567,21 @@ void MoE::addCombineConvolution(metal::CommandGraph &graph, const MoeCombine &co
   graph.addresses(c.matrices);
 }
 
+// 功能：执行 MoE 路由器打分与专家 Top-K 选路；当视觉掩码与视觉偏置均提供时对图像行切换 bias_vl。
+// 参数：graph 计算图；input 隐状态输入；router/sharedScalarGate 路由与共享门权重；selectionBias 文本偏置；
+//      scores/selected/routingWeights 路由暂存与输出；rows 行数；shape MoE 形状；routerTile 浮点瓦片；
+//      visualSelectionBias 视觉偏置（可选）；visualMask 逐行视觉掩码（可选）。
+// 返回值：无。
 void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input, const QuantizedSegment &router,
                     const QuantizedSegment &sharedScalarGate, const metal::MetalBuffer &selectionBias,
                     const metal::MetalBuffer &scores, const metal::MetalBuffer &selected,
-                    const metal::MetalBuffer &routingWeights, uint32_t rows, MoeShape shape, FloatPlan routerPlan) {
+                    const metal::MetalBuffer &routingWeights, uint32_t rows, MoeShape shape, FloatPlan routerPlan,
+                    const metal::MetalBuffer &visualSelectionBias, const metal::MetalBuffer &visualMask) {
   // The select kernel of this width reads the fp32 scores in rows of as many expert slots.
   const uint32_t width = shape.routerWidth();
   addGgufFloat(graph, input, router, scores, rows, width, 0, FloatOutput::Float32, routerPlan);
-  const MoeRouteParams route{rows, shape.routerInputs(), shape.experts, shape.expertsPerToken};
-  const std::string select = routingKernel("moe_route_select_f32", shape, &CompiledMoeRouting::selectSuffix);
+  const MoeRouteParams route{rows, shape.routerInputs(), shape.experts, shape.expertsPerToken, shape.routeScale};
+  std::string select = routingKernel("moe_route_select_f32", shape, &CompiledMoeRouting::selectSuffix);
   if (shape.selectionBias) {
     graph.add(select, {scores, selectionBias, selected, routingWeights}, MoeBiasedRouteParams{route, shape.routedScale},
               {rows, 1, 1}, {width, 1, 1});
@@ -580,6 +589,17 @@ void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input,
   }
   metal::BufferList bindings{scores};
   if (shape.sharedGate) bindings.insert(bindings.end(), {input, sharedScalarGate.plane0});
+  if (shape.router == MoeRouter::SqrtSoftplusNormalized) {
+    requireBytes(selectionBias, uint64_t{shape.experts} * sizeof(float), "MoE selection bias");
+    bindings.push_back(selectionBias);
+    if (visualSelectionBias && visualMask) {
+      requireBytes(visualSelectionBias, uint64_t{shape.experts} * sizeof(float), "MoE visual selection bias");
+      requireBytes(visualMask, uint64_t{rows}, "MoE visual mask");
+      bindings.push_back(visualSelectionBias);
+      bindings.push_back(visualMask);
+      select += "_vl";
+    }
+  }
   bindings.insert(bindings.end(), {selected, routingWeights});
   graph.add(select, std::move(bindings), route, {rows, 1, 1}, {width, 1, 1});
 }
@@ -629,7 +649,7 @@ void MoE::addExpertLoad(metal::CommandGraph &graph, const metal::MetalBuffer &st
 
 ExpertChunks ExpertChunks::of(std::vector<metal::MetalBuffer> planes, uint32_t floorSlots, uint32_t chunkSlots,
                               uint32_t slots, const QuantizedSegment &gate, const QuantizedSegment &up,
-                              const QuantizedSegment &down, uint32_t guests) {
+                              const QuantizedSegment &down, uint32_t guests, uint32_t slotBytes) {
   const uint64_t all = planes.size() / MOE_EXPERT_CHUNK_ADDRESSES,
                  guestChunks = guests && chunkSlots ? (uint64_t{guests} + chunkSlots - 1) / chunkSlots : 0;
   static_assert((MOE_EXPERT_MAX_CHUNKS + kMostGuestChunks) * MOE_EXPERT_CHUNK_ADDRESSES * sizeof(uint64_t) <=
@@ -683,14 +703,27 @@ ExpertChunks ExpertChunks::of(std::vector<metal::MetalBuffer> planes, uint32_t f
     const QuantFormat &format = routed->format();
     const uint32_t rows = routed->outputSize / slots;
     const uint32_t groups = routed->inputSize / 32, units = groups / format.meta_groups;
-    for (uint64_t chunk = 0; chunk < all; ++chunk) {
-      const uint32_t chunkHeld = held(chunk);
-      for (const auto &[plane, blocks, unitBytes, what] :
-           {std::tuple{0u, groups, format.plane0_bytes, "plane0"},
-            std::tuple{1u, groups, format.plane1_bytes, "plane1"}, std::tuple{2u, units, format.meta_bytes, "meta"}}) {
+    for (const auto &[plane, blocks, unitBytes, what] :
+         {std::tuple{0u, groups, format.plane0_bytes, "plane0"}, std::tuple{1u, groups, format.plane1_bytes, "plane1"},
+          std::tuple{2u, units, format.meta_bytes, "meta"}}) {
+      // A plane's bytes of a segment of `segmentRows` rows.
+      const auto bytesOf = [&](uint64_t segmentRows) {
+        return segmentRows && unitBytes
+                   ? (quant_tile_index(static_cast<uint32_t>(segmentRows - 1), blocks - 1, blocks) + 1) * unitBytes
+                   : 0;
+      };
+      // Of an expert, which a slot of slotBytes holds with its other planes.
+      const uint64_t expert = bytesOf(rows);
+      if (slotBytes && expert > slotBytes)
+        throw std::invalid_argument(std::string("MoE expert ") + name + " " + what + " takes " +
+                                    std::to_string(expert) + " bytes, more than a slot's " +
+                                    std::to_string(slotBytes));
+      for (uint64_t chunk = 0; chunk < count; ++chunk) {
+        const uint32_t chunkHeld = held(chunk);
         const metal::MetalBuffer &view = planes[chunk * MOE_EXPERT_CHUNK_ADDRESSES + z * 3 + plane];
-        const uint64_t bytes =
-            chunkHeld && unitBytes ? (quant_tile_index(chunkHeld * rows - 1, blocks - 1, blocks) + 1) * unitBytes : 0;
+        const uint64_t bytes = !chunkHeld   ? 0
+                               : slotBytes ? uint64_t{chunkHeld - 1} * slotBytes + expert
+                                           : bytesOf(uint64_t{chunkHeld} * rows);
         if (!view || view.sizeBytes() < bytes)
           throw std::invalid_argument(std::string("MoE expert ") + name + " chunk " + std::to_string(chunk) + " " +
                                       what + (view.sizeBytes() < bytes ? " buffer holds " +
@@ -717,6 +750,7 @@ ExpertChunks ExpertChunks::of(std::vector<metal::MetalBuffer> planes, uint32_t f
   chunks.floorSlots_ = floorSlots;
   chunks.chunkSlots_ = chunkSlots;
   chunks.slots_ = slots;
+  chunks.slotBytes_ = slotBytes;
   chunks.routed_ = {routedOf(gate), routedOf(up), routedOf(down)};
   return chunks;
 }
@@ -746,6 +780,38 @@ MoePlan MoE::plan(MoeShape shape, uint32_t rows, MoeConfig config) {
   if (!rows || rows > SPLASH_PREFILL_EXPERT_ROWS)
     throw std::invalid_argument("invalid MoE rows");
   return MoePlan(shape, rows, config);
+}
+
+// 功能：构造跨分块合并的 MoE 预填充执行计划，放宽行数上限至 kMaximumGroupedMoeRows（8192）。
+// 参数：shape MoE 形状定义；rows 合并行数（1..8192）；config MoE 瓦片与精度配置。
+// 返回值：已计算工作区大小与最大瓦片数的 MoePlan。
+MoePlan MoE::groupedPlan(MoeShape shape, uint32_t rows, MoeConfig config) {
+  if (!rows || rows > kMaximumGroupedMoeRows)
+    throw std::invalid_argument("invalid grouped MoE rows");
+  return MoePlan(shape, rows, config);
+}
+
+// 功能：计算跨分块合并 MoE 在 M32/M64 瓦片及可选 INT8 预填充路径下的统一工作区字节上界。
+// 参数：shape MoE 形状；maxRows 最大合并行数（1..kMaximumGroupedMoeRows）；includeInt8 是否包含 INT8 暂存缓冲。
+// 返回值：各字段取最大值后的 MoeWorkspace。
+MoeWorkspace MoE::groupedWorkspace(MoeShape shape, uint32_t maxRows, bool includeInt8) {
+  if (!maxRows || maxRows > kMaximumGroupedMoeRows)
+    throw std::invalid_argument("invalid grouped MoE rows");
+  MoeConfig config;
+  config.int8Passes = includeInt8;
+  const auto tileRows = [](MoeExpertTile tile) { return static_cast<uint32_t>(tile); };
+  MoeWorkspace bound = workspaceFor(shape, maxRows, tileRows(MoeExpertTile::M32), config, false);
+  const auto merge = [&](const MoeWorkspace &candidate) {
+    for (const auto field : kMoeWorkspaceFields) bound.*field = std::max(bound.*field, candidate.*field);
+  };
+  // Two shared slices' chunks never run the 64-row passes (MoePlan refuses them).
+  if (shape.sharedSlices != 2) merge(workspaceFor(shape, maxRows, tileRows(MoeExpertTile::M64), config, false));
+  if (includeInt8) {
+    config.int8Passes = true;
+    merge(workspaceFor(shape, maxRows, tileRows(MoeExpertTile::M32), config, false));
+    if (shape.sharedSlices != 2) merge(workspaceFor(shape, maxRows, tileRows(MoeExpertTile::M64), config, false));
+  }
+  return bound;
 }
 
 } // namespace splash::ops

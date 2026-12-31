@@ -6,7 +6,7 @@
 
 // Selects each row's top_k experts, by descending score then ascending id, and their fp32 weights, one row per
 // threadgroup. A biased selection ranks by sigmoid(score) + bias but weighs by the sigmoid alone.
-enum class MoeRouter : uint { Softmax, SigmoidNormalized };
+enum class MoeRouter : uint { Softmax, SigmoidNormalized, SqrtSoftplusNormalized };
 inline uint moe_route_rows(constant MoeRouteParams &params) { return params.rows; }
 inline uint moe_route_rows(constant MoeBiasedRouteParams &params) { return params.route.rows; }
 inline uint moe_route_top_k(constant MoeRouteParams &params) { return params.top_k; }
@@ -480,3 +480,269 @@ kernel void moe_combine_convolution(
   const ulong i = ulong(packed) * p.channels + c;
   output[i] = bfloat((p.residual ? residual[i] : 0.0f) + y);
 }
+
+// ---------------------------------------------------------------------------
+// 以下为 feat/ds41-1.7.7 引入的路由选择路径（DeepSeek-V4.1-Flash 的 SqrtSoftplusNormalized 路由）：
+// sqrt(softplus(score)) + 选择偏置 排序、按权重自身归一化；名字统一加 ds41_ 前缀，避免与 HEAD 的
+// moe_route_selection（Softmax/SigmoidNormalized，无 row_weights）同名冲突。HEAD 已派发的入口不变。
+// ---------------------------------------------------------------------------
+// MoeRouteParams 与偏置路由参数的 experts 访问器（HEAD 侧模板内联读取，未单列）。
+inline uint moe_route_experts(constant MoeRouteParams &params) { return params.experts; }
+inline uint moe_route_experts(constant MoeBiasedRouteParams &params) { return params.route.experts; }
+// ds41 路由权重的 scale：Softmax/Sigmoid 入口沿用 HEAD 的 moe_route_scale（恒 1）；
+// SqrtSoftplus 入口按权重定义读取 MoeRouteParams::route_scale。
+inline float ds41_moe_route_scale(constant MoeRouteParams &params) { return params.route_scale; }
+inline float ds41_moe_route_scale(constant MoeBiasedRouteParams &params) { return params.scale; }
+
+// log(1 + e^x) without overflow: e^-|x| past fp32's 1 + e^-|x| by its series.
+inline float moe_softplus(float x) {
+  const float tail = exp(-fabs(x));
+  return max(x, 0.0f) + (tail < 1e-4f ? tail * (1.0f - 0.5f * tail) : log(1.0f + tail));
+}
+
+template <uint Slots, MoeRouter Router, uint Shared, bool SharedGate, class Params>
+__attribute__((always_inline)) inline void
+ds41_moe_route_selection(device const float *scores, device const float *bias, device bfloat *input,
+                    device const float *shared_gate, device uint *selected, device float *routing_weights,
+                    constant Params &params, uint group, uint thread_index, uint simd_lane, uint simd_group,
+                    threadgroup float *row_scores, threadgroup float *ordered, threadgroup float *scalar_partials,
+                    threadgroup float *row_weights) {
+  constexpr bool Biased = is_same<Params, MoeBiasedRouteParams>::value;
+  constexpr uint Simdgroups = Slots / 32;
+  constexpr uint ExpertsPerLane = Slots / 32;
+  const uint row = group;
+  if (row >= moe_route_rows(params))
+    return;
+  // A biased selection's logits, whose sigmoids weigh its experts.
+  device const float *row_logits = Biased ? scores + ulong(row) * Slots : nullptr;
+  if constexpr (Biased) {
+    row_scores[thread_index] = thread_index < moe_route_experts(params)
+                                   ? splash_sigmoid(row_logits[thread_index]) + bias[thread_index]
+                                   : -numeric_limits<float>::infinity();
+  } else if constexpr (Router == MoeRouter::SqrtSoftplusNormalized) {
+    float score = -numeric_limits<float>::infinity();
+    if (thread_index < moe_route_experts(params)) {
+      score = scores[ulong(row) * Slots + thread_index];
+      // Rank by the biased weight; keep the weight.
+      const float weight = sqrt(moe_softplus(score));
+      row_weights[thread_index] = weight;
+      score = weight + bias[thread_index];
+    }
+    row_scores[thread_index] = score;
+  } else {
+    row_scores[thread_index] =
+        thread_index < moe_route_experts(params)
+            ? scores[ulong(row) * Slots + thread_index]
+            : -numeric_limits<float>::infinity();
+  }
+
+  if constexpr (SharedGate) {
+    device bfloat *row_input = input + ulong(row) * params.input_size;
+    float scalar = 0.0f;
+    for (uint dimension = thread_index; dimension < params.input_size;
+         dimension += Slots) {
+      scalar += float(row_input[dimension]) *
+                shared_gate[dimension];
+    }
+    scalar = simd_sum(scalar);
+    if (simd_lane == 0)
+      scalar_partials[simd_group] = scalar;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  // The row's first route: the shared slices' threads route theirs first.
+  ulong row_routes;
+  if constexpr (Shared > 0) {
+    row_routes = ulong(row) * (params.top_k + Shared);
+    // Thread s routes shared slice s, the row's route top_k + s.
+    if (thread_index < Shared) {
+      const uint route = params.top_k + thread_index;
+      float total = 0.0f;
+      if constexpr (SharedGate)
+        for (uint partial = 0; partial < Simdgroups; ++partial)
+          total += scalar_partials[partial];
+      selected[row_routes + route] = params.experts + thread_index;
+      routing_weights[row_routes + route] = SharedGate ? splash_sigmoid(total) : 1.0f;
+    }
+  }
+  if (simd_group != 0)
+    return;
+  if constexpr (Shared == 0)
+    row_routes = ulong(row) * moe_route_top_k(params);
+  // Lane l holds experts l, l + 32, ... Each rank takes the highest remaining
+  // score and the lowest expert id among ties.
+  float lane_scores[ExpertsPerLane];
+  for (uint slot = 0; slot < ExpertsPerLane; ++slot)
+    lane_scores[slot] = row_scores[simd_lane + 32 * slot];
+  for (uint rank = 0; rank < moe_route_top_k(params); ++rank) {
+    float best = -numeric_limits<float>::infinity();
+    uint best_slot = 0;
+    for (uint slot = 0; slot < ExpertsPerLane; ++slot) {
+      if (lane_scores[slot] > best) {
+        best = lane_scores[slot];
+        best_slot = slot;
+      }
+    }
+    const float row_best = simd_max(best);
+    const uint candidate =
+        best == row_best ? simd_lane + 32 * best_slot : 0xFFFFFFFFu;
+    const uint winner = simd_min(candidate);
+    if (candidate == winner)
+      lane_scores[best_slot] = -numeric_limits<float>::infinity();
+    if (simd_lane == 0) {
+      if constexpr (Router == MoeRouter::SqrtSoftplusNormalized)
+        ordered[rank] = row_weights[winner];
+      else
+        // A biased selection's winner's sigmoid weighs it; its bias only ranked it.
+        ordered[rank] = Biased ? splash_sigmoid(row_logits[winner]) : row_best;
+      selected[row_routes + rank] = winner;
+    }
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint rank = simd_lane; rank < moe_route_top_k(params); rank += 32) {
+    float denominator = 0.0f;
+    if constexpr (Router == MoeRouter::SqrtSoftplusNormalized) {
+      for (uint other = 0; other < moe_route_top_k(params); ++other)
+        denominator += ordered[other];
+      routing_weights[row_routes + rank] =
+          ordered[rank] / (denominator + 1e-20f) * ds41_moe_route_scale(params);
+    } else if constexpr (Router == MoeRouter::Softmax) {
+      for (uint other = 0; other < moe_route_top_k(params); ++other) {
+        denominator +=
+            fast::exp2((ordered[other] - ordered[0]) * 1.44269504089f);
+      }
+      routing_weights[row_routes + rank] =
+          fast::exp2((ordered[rank] - ordered[0]) * 1.44269504089f) /
+          denominator;
+    } else {
+      // A biased selection's ordered holds the sigmoids.
+      for (uint other = 0; other < moe_route_top_k(params); ++other)
+        denominator += Biased ? ordered[other] : splash_sigmoid(ordered[other]);
+      routing_weights[row_routes + rank] = (Biased ? ordered[rank] : splash_sigmoid(ordered[rank])) /
+                                           (denominator + 1e-20f) * ds41_moe_route_scale(params);
+    }
+  }
+}
+
+template <uint Slots, MoeRouter Router, uint Shared, bool SharedGate>
+inline void ds41_moe_route_select(device const float *scores, device bfloat *input,
+                             device const float *shared_gate, device uint *selected,
+                             device float *routing_weights,
+                             constant MoeRouteParams &params, uint group,
+                             uint thread_index, uint simd_lane,
+                             uint simd_group, threadgroup float *row_scores,
+                             threadgroup float *ordered,
+                             threadgroup float *scalar_partials,
+                             device const float *selection_bias,
+                             threadgroup float *row_weights) {
+  ds41_moe_route_selection<Slots, Router, Shared, SharedGate>(scores, selection_bias, input, shared_gate, selected,
+                                                         routing_weights, params, group, thread_index, simd_lane,
+                                                         simd_group, row_scores, ordered, scalar_partials,
+                                                         row_weights);
+}
+template <uint Slots>
+inline void ds41_moe_route_select_biased(device const float *scores, device const float *bias, device uint *selected,
+                                    device float *routing_weights, constant MoeBiasedRouteParams &p, uint row,
+                                    uint thread_index, uint simd_lane, uint simd_group,
+                                    threadgroup float *row_scores, threadgroup float *ordered) {
+  ds41_moe_route_selection<Slots, MoeRouter::SigmoidNormalized, 0, false>(scores, bias, nullptr, nullptr, selected,
+                                                                     routing_weights, p, row, thread_index,
+                                                                     simd_lane, simd_group, row_scores, ordered,
+                                                                     nullptr, nullptr);
+}
+
+// The router's fp32 scores (kernels/shared/gguf_float.metal) in rows of
+// Slots expert slots and, with a gated shared expert, the F32 shared-expert
+// scalar gate, each routing a compiled routing (ops::kCompiledMoeRoutings)
+// under its select suffix: the softmax one on SPLASH_MOE_EXPERT_SLOTS slots
+// or (_e512) SPLASH_MOE_WIDE_EXPERT_SLOTS, Qwen3.8-Flash-Next's 512 experts,
+// Flint's on SPLASH_MOE_EXPERT_SLOTS, its 256, and DeepSeek-V4.1's on either,
+// the wide one for its 384.
+#define DS41_MOE_ROUTE_SELECT_BODY(Slots, Router, Shared, SharedGate, input, shared_gate, \
+                              selection_bias, row_weights)                     \
+    threadgroup float row_scores[Slots];                                       \
+    threadgroup float ordered[Slots];                                          \
+    threadgroup float scalar_partials[Slots / 32];                             \
+    ds41_moe_route_select<Slots, Router, Shared, SharedGate>(                       \
+        scores, input, shared_gate, selected, routing_weights, params, group,  \
+        thread_index, simd_lane, simd_group, row_scores, ordered,              \
+        scalar_partials, selection_bias, row_weights);
+
+#define DS41_MOE_ROUTE_SELECT_ENTRY(Name, Slots, Router, Shared)                    \
+  kernel void Name(                                                            \
+      device const float *scores [[buffer(0)]],                                \
+      device bfloat *input [[buffer(1)]],                                      \
+      device const float *shared_gate [[buffer(2)]],                           \
+      device uint *selected [[buffer(3)]],                                     \
+      device float *routing_weights [[buffer(4)]],                             \
+      constant MoeRouteParams &params [[buffer(5)]],                           \
+      uint group [[threadgroup_position_in_grid]],                             \
+      uint thread_index [[thread_index_in_threadgroup]],                       \
+      uint simd_lane [[thread_index_in_simdgroup]],                            \
+      uint simd_group [[simdgroup_index_in_threadgroup]]) {                    \
+    DS41_MOE_ROUTE_SELECT_BODY(Slots, Router, Shared, true, input, shared_gate,     \
+                          nullptr, row_scores)                                 \
+  }
+// A shared expert without the gate, which reads neither the input nor a gate.
+#define DS41_MOE_ROUTE_SELECT_UNGATED_ENTRY(Name, Slots, Router, Shared)            \
+  kernel void Name(                                                            \
+      device const float *scores [[buffer(0)]],                                \
+      device uint *selected [[buffer(1)]],                                     \
+      device float *routing_weights [[buffer(2)]],                             \
+      constant MoeRouteParams &params [[buffer(3)]],                           \
+      uint group [[threadgroup_position_in_grid]],                             \
+      uint thread_index [[thread_index_in_threadgroup]],                       \
+      uint simd_lane [[thread_index_in_simdgroup]],                            \
+      uint simd_group [[simdgroup_index_in_threadgroup]]) {                    \
+    DS41_MOE_ROUTE_SELECT_BODY(Slots, Router, Shared, false, nullptr, nullptr,      \
+                          nullptr, row_scores)                                 \
+  }
+// A router that ranks by a weight plus the block's selection bias, F32 per
+// expert, and an ungated shared expert.
+#define DS41_MOE_ROUTE_SELECT_BIASED_ENTRY(Name, Slots, Router, Shared)             \
+  kernel void Name(                                                            \
+      device const float *scores [[buffer(0)]],                                \
+      device const float *selection_bias [[buffer(1)]],                        \
+      device uint *selected [[buffer(2)]],                                     \
+      device float *routing_weights [[buffer(3)]],                             \
+      constant MoeRouteParams &params [[buffer(4)]],                           \
+      uint group [[threadgroup_position_in_grid]],                             \
+      uint thread_index [[thread_index_in_threadgroup]],                       \
+      uint simd_lane [[thread_index_in_simdgroup]],                            \
+      uint simd_group [[simdgroup_index_in_threadgroup]]) {                    \
+    threadgroup float row_weights[Slots];                                      \
+    DS41_MOE_ROUTE_SELECT_BODY(Slots, Router, Shared, false, nullptr, nullptr,      \
+                          selection_bias, row_weights)                         \
+  }
+// 支持逐行视觉掩码切换偏置（bias_vl）的 SqrtSoftplus 路由选择入口。
+#define DS41_MOE_ROUTE_SELECT_BIASED_VL_ENTRY(Name, Slots, Router, Shared)          \
+  kernel void Name(                                                            \
+      device const float *scores [[buffer(0)]],                                \
+      device const float *selection_bias [[buffer(1)]],                        \
+      device const float *visual_bias [[buffer(2)]],                           \
+      device const uchar *visual_mask [[buffer(3)]],                           \
+      device uint *selected [[buffer(4)]],                                     \
+      device float *routing_weights [[buffer(5)]],                             \
+      constant MoeRouteParams &params [[buffer(6)]],                           \
+      uint group [[threadgroup_position_in_grid]],                             \
+      uint thread_index [[thread_index_in_threadgroup]],                       \
+      uint simd_lane [[thread_index_in_simdgroup]],                            \
+      uint simd_group [[simdgroup_index_in_threadgroup]]) {                    \
+    threadgroup float row_weights[Slots];                                      \
+    device const float *bias =                                                 \
+        (group < params.rows && visual_mask[group]) ? visual_bias : selection_bias; \
+    DS41_MOE_ROUTE_SELECT_BODY(Slots, Router, Shared, false, nullptr, nullptr,      \
+                          bias, row_weights)                                   \
+  }
+DS41_MOE_ROUTE_SELECT_BIASED_ENTRY(moe_route_select_f32_sqrtsoftplus_s1, SPLASH_MOE_EXPERT_SLOTS,
+                              MoeRouter::SqrtSoftplusNormalized, 1)
+DS41_MOE_ROUTE_SELECT_BIASED_ENTRY(moe_route_select_f32_e512_sqrtsoftplus_s1, SPLASH_MOE_WIDE_EXPERT_SLOTS,
+                              MoeRouter::SqrtSoftplusNormalized, 1)
+DS41_MOE_ROUTE_SELECT_BIASED_VL_ENTRY(moe_route_select_f32_sqrtsoftplus_s1_vl, SPLASH_MOE_EXPERT_SLOTS,
+                                 MoeRouter::SqrtSoftplusNormalized, 1)
+DS41_MOE_ROUTE_SELECT_BIASED_VL_ENTRY(moe_route_select_f32_e512_sqrtsoftplus_s1_vl, SPLASH_MOE_WIDE_EXPERT_SLOTS,
+                                 MoeRouter::SqrtSoftplusNormalized, 1)
+#undef DS41_MOE_ROUTE_SELECT_BIASED_VL_ENTRY
+#undef DS41_MOE_ROUTE_SELECT_BIASED_ENTRY
+#undef DS41_MOE_ROUTE_SELECT_UNGATED_ENTRY
+#undef DS41_MOE_ROUTE_SELECT_ENTRY
+#undef MOE_ROUTE_SELECT_BODY

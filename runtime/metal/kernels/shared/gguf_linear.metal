@@ -468,6 +468,65 @@ template [[host_name("gguf_prefill_q80_u_streams_branch")]] kernel decltype(gguf
 QUANT_DENSE_FORMATS(GGUF_PREFILL_DENSE_FORMAT)
 #undef GGUF_PREFILL_DENSE_FORMAT
 #undef GGUF_PREFILL_DENSE
+// ==================== 以下合并自 feat/ds41-1.7.7（DeepSeek-V4.1 引擎）====================
+// 分组单派发预填充：把 N 路并发的小型预填充（grouped M64 路径）合成一次派发，
+// 消除逐路串行的小网格派发与后置 RowCopy::addJoinGroups。逐比特等价于逐组分别预填充再拼装。
+
+template <class F, ushort RowsPerSG, ushort Simdgroups, ushort TileN, ushort KS, class Store>
+inline void gguf_prefill_sums(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta,
+                              uint input_size, uint output_origin, uint rows, threadgroup half *stage,
+                              threadgroup half2 *tl, uint simd_lane, uint simd_group, Store store) {
+  const bool owns_rows = simd_group * RowsPerSG < rows;   // uniform per simdgroup
+  device bfloat *rows_input = input + ulong(simd_group) * RowsPerSG * input_size;
+  auto acc = staged_accumulator<RowsPerSG, TileN, KS>(rows_input, input_size, stage);
+  gguf_zero(acc);
+  gguf_staged_steps<F, RowsPerSG, TileN, KS, Simdgroups * 32>(rows_input, w0, w1, meta, input_size, output_origin, stage, tl,
+                                                              simd_group * 32 + simd_lane, 0, input_size / KS, 0, owns_rows,
+                                                              acc);
+  if (!owns_rows) return;
+#pragma unroll
+  for (ushort i = 0; i < acc.get_capacity(); ++i) {
+    if (!acc.is_valid_element(i)) continue;
+    auto index = acc.get_multidimensional_index(i);
+    store(simd_group * RowsPerSG + index[1], output_origin + index[0], acc[i]);
+  }
+}
+template <class F, ushort RowsPerSG, ushort Simdgroups, ushort TileN, ushort KS, GgufEpilogue Ep = EpNone>
+inline void gguf_prefill_tile(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta, device bfloat *output,
+                    uint input_size, uint output_origin, uint rows, threadgroup half *stage, threadgroup half2 *tl,
+                    uint simd_lane, uint simd_group, uint out_stride, uint out_offset, device bfloat *aux = nullptr) {
+  gguf_prefill_sums<F, RowsPerSG, Simdgroups, TileN, KS>(input, w0, w1, meta, input_size, output_origin, rows, stage, tl,
+                                                         simd_lane, simd_group, [&](uint row, uint column, float v) {
+    const ulong o = ulong(row) * out_stride + out_offset + column;
+    output[o] = gguf_epilogue<Ep>(v, aux, o);
+  });
+}
+
+
+#define GGUF_PREFILL_GROUPED(F, f)                                                                                 \
+  kernel void gguf_prefill_grouped_##f(device bfloat *input [[buffer(0)]], device bfloat *output [[buffer(1)]],    \
+                                       constant GgufGroupedPrefillParams &p [[buffer(2)]],                         \
+                                       constant ulong *addrs [[buffer(3)]],                                        \
+                                       uint3 group [[threadgroup_position_in_grid]],                               \
+                                       uint simd_lane [[thread_index_in_simdgroup]],                               \
+                                       uint simd_group [[simdgroup_index_in_threadgroup]]) {                       \
+    GGUF_PREFILL_TABLES(F);                                                                                        \
+    const uint g = group.z;                                                                                        \
+    if (g >= p.groups) return;                                                                                     \
+    device uchar *w0 = reinterpret_cast<device uchar *>(addrs[3u * g + 0u]);                                       \
+    device uchar *w1 = reinterpret_cast<device uchar *>(addrs[3u * g + 1u]);                                       \
+    device uchar *meta = reinterpret_cast<device uchar *>(addrs[3u * g + 2u]);                                     \
+    const uint first = group.x * GGUF_PREFILL_SHARED_ROWS, rows = p.rows > first ? p.rows - first : 0u;                   \
+    device bfloat *group_in = input + ulong(g) * p.in_group_stride + ulong(first) * p.input_size;                  \
+    gguf_prefill_tile<F, GGUF_PREFILL_SHARED_SIMDGROUP_ROWS, GGUF_PREFILL_SHARED_SIMDGROUPS, GGUF_TILE_COLUMNS,                  \
+                      GGUF_PREFILL_SHARED_STEP>(group_in, w0, w1, meta, output + ulong(first) * p.out_stride,             \
+                                         p.input_size, group.y * GGUF_TILE_COLUMNS, rows, stage, tl, simd_lane,    \
+                                         simd_group, p.out_stride, g * p.group_output_size);                       \
+  }
+GGUF_PREFILL_GROUPED(FmtMXFP8, mxfp8)
+GGUF_PREFILL_GROUPED(FmtQ80, q80)
+GGUF_PREFILL_GROUPED(FmtBF16, bf16)
+#undef GGUF_PREFILL_GROUPED
 #undef GGUF_PREFILL_TABLES
 #undef GGUF_PREFILL_THREAD
 
@@ -703,3 +762,4 @@ GGUF_DECODE_INT8_FORMAT(FmtPQ20, pq20)
 #undef GGUF_SEGMENT_INDEX
 #undef GGUF_SEGMENTS
 #undef GGUF_SEGMENT
+

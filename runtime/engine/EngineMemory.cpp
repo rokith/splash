@@ -100,7 +100,7 @@ Engine::ResidentRoom Engine::residentRoom(const Request &active, const ClaimSpec
   own.add(chain);
   const uint32_t held = cache_.residentChainPages(chain);
   const LaneDemand lanes = laneDemand();
-  const uint32_t pages = kvBlocksFor(tokens + model::ExecutionLimits::speculativeScratchTokens);
+  const uint32_t pages = kvBlocksFor(tokens + model_.commandLimits().verifyRows - 1);
   const uint32_t blocks = pages - std::min(pages, held) + lanes.fullPages;
   Need need = cache_.growthNeed(blocks);
   const uint64_t beside = model_.startStateBytes() + lanes.bytes;
@@ -130,7 +130,7 @@ StartExchange Engine::startExchange(const Request &start) {
   if (std::exchange(refreshBeforeExchange_, false))
     refreshWantedChains();
   const LaneDemand lanes = laneDemand(true);
-  const uint64_t tokens = projectedTokens(start) + model::ExecutionLimits::speculativeScratchTokens;
+  const uint64_t tokens = projectedTokens(start) + model_.commandLimits().verifyRows - 1;
   const uint32_t blocks = kvBlocksFor(tokens);
   const auto &probe = start.admissionProbe;
   const uint32_t held = probe ? cache_.residentChainPages(probe->restoredChain()) : 0;
@@ -155,7 +155,7 @@ StartExchange Engine::startExchange(const Request &start) {
   projected.afterStart = true;
   // A peer's projected extent does not yet exist. Only pages already here count toward in-place reuse.
   const uint64_t available = (held + cache_.growthPages(0)) * KvCache::pageTokens;
-  const uint64_t first = start.exactTokens.size() + model::ExecutionLimits::targetVerifyRows;
+  const uint64_t first = start.exactTokens.size() + model_.commandLimits().verifyRows;
   using Reuse = StartExchange::Reuse;
   const Reuse pooled = fullyPooled && tokens <= available            ? Reuse::FullProjection
                        : restored && !capture && first <= available ? Reuse::RestoredPrompt
@@ -185,7 +185,7 @@ Engine::LaneDemand Engine::laneDemand(bool withScratch) const {
         demand.bytes += model_.stagingShortfall(id, nextCommandPages(peer));
     }
     const uint64_t projection =
-        projectedTokens(peer) + (withScratch ? model::ExecutionLimits::speculativeScratchTokens : 0);
+        projectedTokens(peer) + (withScratch ? model_.commandLimits().verifyRows - 1 : 0);
     const uint64_t held = kvCapacity(id);
     const uint32_t heldBlocks = kvBlocksFor(held);
     if (peer.kvMode == KvMode::Spill) {
@@ -287,7 +287,7 @@ uint32_t Engine::nextCommandPages(const Request &active) const {
   const uint64_t end =
       scheduler_.phase(id) == Phase::Prefill
           ? std::min<uint64_t>(scheduler_.promptProcessed(id) + model_.commandLimits().commandRows, active.promptTokens)
-          : active.exactTokens.size() + model::ExecutionLimits::targetVerifyRows;
+          : active.exactTokens.size() + model_.commandLimits().verifyRows;
   return kvBlocksFor(end);
 }
 
@@ -330,8 +330,9 @@ Engine::InMemory Engine::inMemory(const Request &active, const ClaimSpec &spec) 
     return {.admission = SpillAdmission::Resident};
   if (spec.cls == ClaimClass::Start)
     return {.admission = SpillAdmission::Waiting};
-  // The KV must hold a token past the prompt and the rows past it that the decode step verifies.
-  constexpr uint64_t rows = model::ExecutionLimits::speculativeScratchTokens;
+  // The KV must hold a token past the prompt and the rows past it that the decode step verifies
+  // (workEndOf): a lane of T tokens takes the KV of T + verifyRows - 1 at its last step.
+  const uint64_t rows = model_.commandLimits().verifyRows - 1;
   const uint64_t minimum = active.exactTokens.size() + rows + 1;
   if (room.heldTokens < minimum)
     room = residentRoom(active, spec, active.exactTokens.size() + 1);
@@ -732,7 +733,7 @@ void Engine::reserveReplyCapture(Request &active, std::vector<StateCapture> &sta
   const auto held = static_cast<uint32_t>(active.exactTokens.size());
   const uint32_t page = (held / KvCache::pageTokens + 1) * KvCache::pageTokens;
   const uint32_t output = active.outputLimit - (held - active.promptTokens);
-  if (page - held > std::min(model::ExecutionLimits::targetVerifyRows, output))
+  if (page - held > std::min(model_.commandLimits().verifyRows, output))
     return;
   // Claim once a page. A reply one page past a resident prompt state does not trade the prompt's point for its own.
   const uint32_t prompt = promptReplayBoundary(active);

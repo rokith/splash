@@ -60,8 +60,8 @@ inline void tile_sums(device const bfloat *rows, uint K, Planes planes, uint col
                                                GGUF_COLUMN_SPLITS, shared.table, ushort(lane), fold);
   };
   // Selected once, outside the K loop.
-  constexpr bool shortTile = Fragments == 1 && (F::Id == GGUF_FMT_Q4K || is_same<F, FmtAF4G64>::value ||
-                                                is_same<F, FmtAF4G128>::value);
+  constexpr bool shortTile = Fragments == 1 && (F::Id == GGUF_FMT_Q4K || is_same<F, FmtAF4G64>::value || is_same<F, FmtAF4G128>::value);
+  static_assert(Fragments >= 0, "");
   if (shortTile && live <= 8)
     sums(integral_constant<ushort, 8>());
   else if (Walked && live <= GGUF_FRAGMENT_ROWS)
@@ -487,6 +487,30 @@ GGUF_MATRIX_TRELLIS_STAGED(48) GGUF_MATRIX_TRELLIS_STAGED(56) GGUF_MATRIX_TRELLI
 #undef GGUF_MATRIX_TRELLIS_STAGED
 #undef GGUF_MATRIX_TRELLIS_REGISTERS
 #undef GGUF_MATRIX_TRELLIS
+// ds41(HNRow 1.7.7): 多分组独立投影单次派发 —— 每组各自的平面地址表 (addrs) 与行组 (row_groups)，
+// grid=(N_g/32, splits, groups * row_groups)，直写拼装输出，省去 8 次小网格派发与后置拼装。
+// 参数：input 分组主序输入；output 行主序拼装输出；partials/counters 切分暂存；p 分组解码参数；addrs 各组平面地址表。
+#define GGUF_MATRIX_GROUPED(Name, F)                                                                              \
+  kernel void Name(device const bfloat *input [[buffer(0)]], device bfloat *output [[buffer(1)]],                \
+                   GGUF_MATRIX_SPLIT_ARGS(2), constant GgufGroupedDecodeParams &p [[buffer(4)]],                 \
+                   constant ulong *addrs [[buffer(5)]], GGUF_MATRIX_THREAD_ARGS) {                               \
+    const uint g = group.z / p.row_groups, rg = group.z % p.row_groups;                                          \
+    if (g >= p.groups) return;                                                                                   \
+    threadgroup gguf_matrix::Shared shared;                                                                      \
+    device uchar *w0 = reinterpret_cast<device uchar *>(addrs[3u * g + 0u]);                                     \
+    device uchar *w1 = reinterpret_cast<device uchar *>(addrs[3u * g + 1u]);                                     \
+    device uchar *meta = reinterpret_cast<device uchar *>(addrs[3u * g + 2u]);                                   \
+    const GgufColumnParams seg{p.rows, p.input_size, p.out_stride, g * p.group_output_size, p.format, p.splits}; \
+    gguf_matrix::project<EpNone, F, false, bfloat>(input + ulong(g) * p.in_group_stride, {w0, w1, meta}, input,  \
+                                                    output, partials, counters, seg, group.x, group.y, rg, sg,    \
+                                                    lane, shared);                                                \
+  }
+GGUF_MATRIX_GROUPED(gguf_matrix_grouped_m16, 1)
+GGUF_MATRIX_GROUPED(gguf_matrix_grouped_m32, 2)
+GGUF_MATRIX_GROUPED(gguf_matrix_grouped_m48, 3)
+// A 64-row tile is Fragments 4, but 1.9.3's matrix_sums (Rows 8/16/32/48) has no 64-row sum path, and
+// ops::matrixRowGroups asks only 16- or 32-row groups, so the m64 instance of ds41 is not needed.
+#undef GGUF_MATRIX_GROUPED
 #undef GGUF_MATRIX_FUSED
 #undef GGUF_MATRIX_MIX
 #undef GGUF_MATRIX_AUX

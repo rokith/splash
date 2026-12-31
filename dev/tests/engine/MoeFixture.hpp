@@ -101,10 +101,18 @@ inline splash::metal::MetalBuffer bfloatBuffer(splash::metal::MetalBackend &back
   return upload(backend, bits.data(), bits.size() * 2, label);
 }
 
-// Expert e lies in slot e of one chunk; formats: gate, up, down, shared gate, up, down.
+// A block of `shape`: its router, shared expert scalar gate (none without
+// shape.sharedGate), a SqrtSoftplusNormalized router's selection bias (one
+// row of shape.experts values), routed experts' and shared expert's gate, up
+// and down,
+// the shared expert's shape.sharedSlices slices in the order the kernels read
+// them (ops::BlockExpertProjection), the routed experts' scales of their
+// products, their weights with expert e in slot e of one chunk of the routed
+// segments (ops::residentExpertChunks), and the formats of the six
+// projections.
 struct Model {
   splash::ops::MoeShape shape;
-  Tensor router, sharedGate;
+  Tensor router, sharedGate, selectionBias;
   std::array<Tensor, 3> routed;   // gate, up, down: experts * N rows
   std::array<Tensor, 3> shared;   // sharedSlices * N rows
   std::vector<float> bias;        // a biased selection's, one an expert
@@ -136,6 +144,11 @@ inline Model makeModel(splash::metal::MetalBackend &backend, const splash::ops::
   m.formats = formats;
   m.router = floating(backend, shape.experts, shape.routerInputs(), 0.05f, rng);
   if (shape.sharedGate) m.sharedGate = floating(backend, 1, hidden, 0.05f, rng);
+  // A selection bias small beside the router's scores (about 0.14 apart),
+  // as a trained one balances the experts' loads: a larger one would pick
+  // the same few experts for every row.
+  if (shape.router == splash::ops::MoeRouter::SqrtSoftplusNormalized)
+    m.selectionBias = floating(backend, 1, shape.experts, 0.02f, rng);
   for (int p = shape.gated() ? 0 : 1; p < 3; ++p) {
     m.routed[p] = quantized(backend, m.formats[p], shape.experts * n[p], k[p], rng);
     // A block without a shared expert has no shared segments.
@@ -144,6 +157,7 @@ inline Model makeModel(splash::metal::MetalBackend &backend, const splash::ops::
   splash::ops::BlockMoeWeights gguf;
   gguf.router = m.router.segment;
   gguf.sharedScalarGate = m.sharedGate.segment;
+  gguf.selectionBias = m.selectionBias.segment.plane0;
   gguf.gate = {m.routed[0].segment, m.shared[0].segment};
   gguf.up = {m.routed[1].segment, m.shared[1].segment};
   gguf.down = {m.routed[2].segment, m.shared[2].segment};

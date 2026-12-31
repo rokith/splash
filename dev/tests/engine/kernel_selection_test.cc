@@ -711,7 +711,7 @@ void narrowMoeSteps() {
     model::forEachFamily([&](const auto &f) {
       if (f.ffnKind != model::QwenFfnKind::SparseMoe) return;
       const MoeShape shape = f.moeBlockShape();
-      for (uint32_t rows = 1; rows <= SPLASH_TARGET_VERIFY_ROWS; ++rows)
+      for (uint32_t rows = 1; rows <= SPLASH_QWEN_VERIFY_ROWS; ++rows)
         for (const StepKind step : {StepKind::Decode, StepKind::Prefill}) {
           const MoePlan plan = plans.moe(shape, QuantizedSegment::kFloat32, rows, step);
           test::require(plan.narrow() == (shape.gated() && rows <= MOE_NARROW_ROWS) && plan.tileRows() == 8,
@@ -738,9 +738,10 @@ void chainedMoeSteps() {
         for (const StepKind step : {StepKind::Decode, StepKind::Prefill})
           for (uint32_t rows = 1; rows <= 2 * most; ++rows) {
             const MoeConfig c = plans.moe(shape, QuantizedSegment::kFloat32, rows, step).configuration();
-            const bool chains =
-                shape.gated() && rows <= most && (family >= 10 || (step == StepKind::Decode &&
-                                                  (c.expertTile == MoeExpertTile::M32 || rows <= 32)));
+            // A chained pass reads at most MOE_CHAINED_MAX_DOWN_COLUMNS column tiles of its down projection.
+            const bool chains = shape.gated() && shape.hiddenSize / GGUF_TILE_COLUMNS <= MOE_CHAINED_MAX_DOWN_COLUMNS &&
+                                rows <= most && (family >= 10 || (step == StepKind::Decode &&
+                                                                   (c.expertTile == MoeExpertTile::M32 || rows <= 32)));
             test::require(c.partedDown == (!shape.gated() && family >= 10 && rows >= moe.partedDownFromRows &&
                                            rows <= MOE_PARTED_DOWN_ROWS),
                           name + ": a down pass of " + std::to_string(rows) + " rows is " +
@@ -1049,7 +1050,7 @@ void attentionPlans(Golden &golden, const std::string &name, const ExecutionPlan
             }
         // The q/k norms of each type the family's loaders store (test::familyNorms).
         const auto ofFamily = [&](const auto &other) { return std::string_view(other.family) == f; };
-        if (library)
+        if (library && !std::is_same_v<std::decay_t<decltype(family)>, model::DeepSeek41Layout>)
           for (const bool float32 : test::normsOfFamilies(ofFamily))
             library->queryKeyNorms(name + " " + f + " " + variant + (float32 ? " f32" : " bf16") + " norms",
                                    family.attentionQueryHeads, layout, v, float32, family.rmsEpsilon);
@@ -1216,6 +1217,7 @@ Int8Paths int8ActivationsOff(const std::string &name, const ExecutionPlans &on, 
     }
   }
   model::forEachFamily([&](const auto &family) {
+    if (!test::attendsPages(family)) return;
     const std::string f(family.family);
     const uint32_t heads = family.attentionQueryHeads;
     // Counts on's INT8 queries. A prompt chunk's pair lists read with INT8 weights choose their splits in steps of
@@ -1381,7 +1383,9 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
                                              family.hyperConnected())));
       }
     }
-    for (const kv::FormatFacts &facts : kv::kFormatFacts) {
+    // A family that reads its KV through an operator of its own (latent attention) has no page kernels.
+    if (test::attendsPages(family))
+      for (const kv::FormatFacts &facts : kv::kFormatFacts) {
       if (!(family.kvFormats & kv::formatBit(facts.format))) continue;
       kv::Layout layout = family.kvLayout();
       layout.format = facts.format;

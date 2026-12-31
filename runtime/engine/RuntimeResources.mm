@@ -181,9 +181,13 @@ void reportStreamedStores(const model::LoadedModel &loaded, const model::Streama
   }
 }
 
-void reportVerifyRows(model::VerifyRows rows, bool streamed) {
-  if (rows == model::VerifyRows::All)
-    logLine("Decode cycles verify up to eight rows a request (--verify-rows all).");
+// The rows the target's decode cycles verify (--verify-rows), and why: those
+// its cycles' cost line's floor passes where its experts stream
+// (model::CostLine). Without a draft a lane's rows are its anchor and the
+// chain its prompt or grammar proposes, whole where no cost line prices them.
+void reportVerifyRows(model::VerifyRows rows, bool streamed, bool drafts) {
+  if (rows == model::VerifyRows::All || (!drafts && !streamed))
+    logLine("Decode cycles verify every row of the ", drafts ? "draft's block (--verify-rows all)." : "host chains.");
   else
     logLine("Decode cycles verify the rows ",
             streamed ? "their cost line's floor passes" : "of the step their measured costs choose",
@@ -340,7 +344,7 @@ std::string startMemoryRefusal(std::string_view why) {
 
 void requireLoadedModel(const model::LoadedModel &loaded) {
   if (!loaded.targetActualAllocatedBytes() ||
-      !loaded.draft.actualAllocatedBytes ||
+      (loaded.descriptor.draft.present() && !loaded.draft.actualAllocatedBytes) ||
       (loaded.descriptor.hasVision() && !loaded.vision.actualAllocatedBytes) ||
       loaded.manifestFingerprintSha256.empty() ||
       loaded.targetManifestFingerprint().empty()) {
@@ -493,7 +497,8 @@ RuntimeResources::RuntimeResources(const RuntimeResourcesConfig &config, std::un
   kvPool_ = std::make_unique<KvPool>(
       *kvPages_,
       model::ExecutionLimits::runwayPages(budget.kvExtentPages, budget.maximumBatchWidth, kvLayout.blockPages()));
-  stateStorage_ = std::make_unique<model::QwenStateStorage>(*backend_, admission, states, disk.states);
+  stateStorage_ = std::make_unique<model::QwenStateStorage>(*backend_, admission, states, disk.states,
+                                                              config.model.capabilities.verifyRows);
   if (!disk.kv.empty())
     kvTier_ = std::make_unique<KvPageTier>(*kvPages_, kvFormat, disk.kv, readers_);
   std::optional<CacheSpillPolicy> spillPolicy;
@@ -562,6 +567,8 @@ ModelFiles readModelFiles(metal::MetalBackend &backend, const RuntimeResourcesCo
                                            {.streamExperts = true,
                                             .streamTable = config.pleMemory.mode != StreamedSetting::Mode::Off,
                                             .weights = config.weights});
+  if (files.weights.tableStreamsOnly && config.pleMemory.mode == StreamedSetting::Mode::Off)
+    throw RuntimeResourcesError(RuntimeResourceStage::Configuration, "--ple-memory off: the table only streams");
   // A table that may stream goes through its smallest row cache here.
   files.target = model::plannedTarget(
       backend, config.modelRoot, config.model,
@@ -580,8 +587,7 @@ StreamedMemoryInputs streamedMemoryInputs(const RuntimeResourcesConfig &config, 
                                           uint32_t requestedContextTokens, uint32_t lanes) {
   const model::StreamableWeights &weights = files.weights;
   const model::ModelCapabilities &capabilities = config.model.capabilities;
-  kv::Layout kvLayout = config.model.targetKvLayout;
-  kvLayout.format = config.kvFormat;
+  kv::Layout kvLayout = config.model.kvLayout(config.kvFormat);
   model::CompositeStateLayout states = config.model.stateLayout;
   states.target.format = config.stateFormat;
   states.target.cachedCodes = !config.exactCachedStates;
@@ -595,7 +601,7 @@ StreamedMemoryInputs streamedMemoryInputs(const RuntimeResourcesConfig &config, 
       .requestedContextTokens = requestedContextTokens,
       .relaunchContextTokens = config.relaunchContext,
       .experts = {weights.expertBytes, weights.expertMinimumBytes, config.expertMemory, weights.expertWholeStoreBytes},
-      .table = {weights.tableBytes, weights.tableMinimumBytes, config.pleMemory},
+      .table = {weights.tableBytes, weights.tableMinimumBytes, config.pleMemory, weights.tableBytes, weights.tableStreamsOnly},
       .tableLoads = weights.tableLoads,
       .tableShareBytes = weights.tableShareBytes,
       .hotCacheBytes = config.sparseKvMemory,
@@ -603,7 +609,8 @@ StreamedMemoryInputs streamedMemoryInputs(const RuntimeResourcesConfig &config, 
       .stateSlotBytes = model::SlotFile::slotBytesFor(states.cachedBytes()),
       .cachedStateBytes = states.cachedBytes(),
       .groupPages = model::kPrefillGroupChunks * model::ExecutionLimits::prefillTokenBudget / kv::kPageTokens,
-      .lanes = lanes};
+      .lanes = lanes,
+      .verifyRows = capabilities.verifyRows};
   const kv::SlotFormat kvFormat(kvLayout);
   for (const kv::Component part : kv::kAllComponents)
     if (kvLayout.components() & kv::componentBit(part))
@@ -689,8 +696,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // Declared before the model and the tier, which read on it, so that it is destroyed after them.
   auto readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
 
-  kv::Layout kvLayout = config.model.targetKvLayout;
-  kvLayout.format = config.kvFormat;
+  kv::Layout kvLayout = config.model.kvLayout(config.kvFormat);
   const bool kvMaySpill = config.model.capabilities.sparseKv && kvLayout.spillable();
   // Once the files open the room can only be lower, so the floors the stores were sized beside only shrink.
   uint64_t activeLimitBytes = kvMaySpill ? activeRoomBytes(config, cacheDiskBytes) : cacheDiskBytes;
@@ -736,7 +742,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     ModelMemoryProfile modelProfile{
         config.model.name, config.model.capabilities.maximumContextTokens, kvLayout, footprint, config.stateFormat,
         streamed.plan ? streamed.plan->spill : KvSpillPlan{}, stores.expertBytes ? in.groupPages : 0,
-        requestedContextTokens};
+        requestedContextTokens, config.model.capabilities.verifyRows};
     EngineMemoryPlanResult result = evaluateEngineMemoryPlan(device, modelProfile, config.maximumMemoryBytes);
     while (result.plan && modelProfile.footprint.runtime.holdShardedSelection(asked, result.plan->maximumContextTokens()))
       result = evaluateEngineMemoryPlan(device, modelProfile, config.maximumMemoryBytes);
@@ -912,7 +918,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   }
   const AneFfnModel splitModel =
       aneFfnModel(*backend, loaded, operators, config.kvFormat, config.buildId, {config.cancelled, {}});
-  reportVerifyRows(config.verifyRows, loaded.expertStore() != nullptr);
+  reportVerifyRows(config.verifyRows, loaded.expertStore() != nullptr, loaded.descriptor.draft.present());
   EngineMemoryPlan memoryPlan = requirePlan();
 
   RuntimeCacheIdentity cacheIdentity;

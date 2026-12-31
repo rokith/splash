@@ -56,7 +56,13 @@ struct IntegerScheme {
 
 // A quantized safetensors tensor's parts.
 struct SafetensorsSource {
+  // DeepSeek-V4.1's loaders name codes/scales/biases/bfloat16/scaleRowDivisor in that order, so the
+  // two fields 1.9.3 lacks stay in front of the ones it added after them.
   const SourceTensor *codes = nullptr, *scales = nullptr, *biases = nullptr;
+  // A separate bf16 copy of the scales (DeepSeek-V4.1's block-scaled FP8), which the rows read instead.
+  const SourceTensor *bfloat16 = nullptr;
+  // 每组块缩放共享的输出行数（1 表示逐行 MXFP8/MXFP4；32 表示 DeepSeek-V4.1 32x32 块 FP8 的 UE8M0 缩放）。
+  uint32_t scaleRowDivisor = 1;
   const SourceTensor *zeros = nullptr, *groups = nullptr;
   const SourceTensor *offsets = nullptr;
   IntegerLayout layout = IntegerLayout::Rows;
@@ -107,6 +113,8 @@ struct TensorRows {
   uint64_t first = 0;        // the source row of image row 0
   uint32_t windows = 1;
   uint32_t window = 0;
+  // 为 true 时允许将 16 位浮点有损量化为 MXFP8 或 MXFP4 原生块（如 DSpark 草稿专用 lm_head）。
+  bool lossyFloat16 = false;
 
   [[nodiscard]] uint64_t imageRowBytes() const noexcept { return rowBytes / windows; }
 };
@@ -126,13 +134,17 @@ enum class Conversion : uint8_t {
   CenteredNorm,
   ScaledNorm,
   Logistic,
-  TransposeToFloat32
+  TransposeToFloat32,
+  // 逐元素相乘两个 F32 源张量（ds4 Engram 的 q_norm * k_norm），乘积写进 Copy::product。
+  MultiplyFloat32
 };
 struct Copy {
   uint64_t destination = 0;
   TensorRows source;
   Conversion conversion = Conversion::None;
   double factor = 1.0, offset = 0.0;
+  // 仅用于 Conversion::MultiplyFloat32：逐元素相乘的第二个 F32 源张量（如 ds4 Engram 的 q_norm * k_norm）。
+  std::optional<TensorRows> product{};
 };
 // The sources' rows in order, then zero rows up to `rows`.
 struct Repack {
@@ -279,10 +291,18 @@ public:
   void copy(TensorRows source, Conversion conversion = Conversion::None, double factor = 1.0);
   // One section of the copies' values back to back; it sets their destinations.
   void gather(std::vector<Copy> copies);
+  // Rows of several sources copied one after another into a section of their own, converted as `conversion` says.
+  void gather(const std::vector<TensorRows> &sources, Conversion conversion = Conversion::None);
   // Copies to `destination`, inside a section already laid out.
   void copyAt(uint64_t destination, TensorRows source, Conversion conversion, double factor = 1.0);
   // A section of F32 values that no tensor holds.
   void values(std::span<const float> given);
+  // 功能：分配一个 F32 段并记录两个同形状 F32 张量的逐元素乘积拷贝（如 engram_q_norm * engram_k_norm）。
+  // 参数：left 左操作数张量行；right 右操作数张量行。
+  // 返回值：无。
+  void copyProduct(TensorRows left, TensorRows right);
+  // The descriptor of a tensor of `type`, quantized in `format` (a float or native-rows tensor has neither per-group
+  // nor meta bytes).
   void descriptor(uint32_t type, uint64_t rows, uint64_t columns, const QuantFormat &format,
                   const GgufPlaneBytes &bytes, const std::string &name);
   // The caller adds the sources before repack() takes it.
@@ -361,7 +381,24 @@ struct Section final {
                                                   const std::function<std::vector<Section>(uint32_t)> &layer,
                                                   const std::vector<Section> &head);
 
-// Where the GGUF holds the rows of table `name`; throws GgufError for a tensor its image would not copy as stored.
+// The images of a DSpark draft's GGUF (architecture dflash, model/DSpark.hpp):
+// each of its layers' (DeepSeek-V4.1's of window attention alone, `layers`
+// its geometry, DeepSeek41Gguf::layer), then its head's: the norm of the
+// target's rows (enc.output_norm) and their projection from `mainLayers`
+// target layers' (fc), its output norm, its Markov head's projection of rank
+// `markovRank` (markov_w2, run in fp32) and its confidence head's weights
+// (conf_proj); then its Markov head's embedding rows (markov_w1) in the
+// embedding's place, as it borrows the target's token embedding and head.
+// Checks the metadata as planImages does a target's; throws GgufError naming
+// every mismatch.
+[[nodiscard]] std::vector<Image> planDSparkImages(const GgufFile &file, const QwenTargetDimensions &layers,
+                                                  uint32_t mainLayers, uint32_t markovRank);
+
+// Where the GGUF holds the rows of the tensor `name`, a table of `columns`
+// values a row whose image copies its rows as stored (a family's
+// table), for reading them from the file. Throws GgufError for a tensor of a
+// type its image does not copy as stored, of another width or of a rotated
+// GGUF.
 [[nodiscard]] StreamedRows tableRows(const GgufFile &file, const std::string &name, uint64_t columns);
 
 } // namespace splash::model::gguf

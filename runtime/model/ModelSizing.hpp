@@ -30,6 +30,9 @@ struct StreamableWeights final {
   bool tableLoads = false;
   // Why the table cannot stream; it is then among loadedBytes.
   std::string tableRefusal;
+  // Whether the table only streams (DeepSeek-V4.1's Engram tables, which its
+  // target reads through their store alone): never loaded whole.
+  bool tableStreamsOnly = false;
 };
 
 // Planned from the metadata alone; a part `streams` does not let stream is among the images that load.

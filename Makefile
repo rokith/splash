@@ -242,6 +242,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/AneFfn.cpp \
 	runtime/ops/AneFfnCalibration.cpp \
 	runtime/ops/AneFfnMeasurement.cpp \
+	runtime/ops/DeepSeek41Vision.cpp \
 	runtime/ops/DenseAttention.cpp \
 	runtime/ops/DenseLinear.cpp \
 	runtime/ops/DraftAttention.cpp \
@@ -262,6 +263,12 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/Normalization.cpp \
 	runtime/ops/HyperConnection.cpp \
 	runtime/ops/StreamMix.cpp \
+	runtime/ops/ManifoldHyperConnection.cpp \
+	runtime/ops/LatentAttention.cpp \
+	runtime/ops/Engram.cpp \
+	runtime/ops/DSparkMarkov.cpp \
+	runtime/ops/LatentIndex.cpp \
+	runtime/ops/LatentRotation.cpp \
 	runtime/ops/NgramEmbedding.cpp \
 	runtime/ops/ShortConvolution.cpp \
 	runtime/ops/BlockResidualMix.cpp \
@@ -308,6 +315,16 @@ ENGINE_CPP_SOURCES := \
 	runtime/engine/Status.cpp \
 	runtime/model/WeightStore.cpp \
 	runtime/model/GgufFile.cpp \
+	runtime/model/DeepSeek41.cpp \
+	runtime/model/DeepSeek41Safetensors.cpp \
+	runtime/model/DeepSeek41Target.cpp \
+	runtime/model/DeepSeek41Vision.cpp \
+	runtime/model/DeepSeek41RemotePrefill.cpp \
+	runtime/model/PrefillHelperWire.cpp \
+	runtime/model/PrefillHelperSession.cpp \
+	runtime/model/DSpark.cpp \
+	runtime/model/DSparkDraft.cpp \
+	runtime/model/DSparkMarkovTrainer.cpp \
 	runtime/model/GgufImage.cpp \
 	runtime/model/GgufTarget.cpp \
 	runtime/model/SafetensorsImage.cpp \

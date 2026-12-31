@@ -17,13 +17,14 @@ namespace {
 constexpr uint32_t kChunkRows = ExecutionLimits::prefillTokenBudget;
 constexpr uint32_t kMixerQueries = 3;
 static_assert(kMixerQueries <= ops::MessageGate::kMaximumGates, "a layer's mixer gates run as one call");
-
 // Places a chunk's or a decode step's scratch tensors. Persistent tensors keep disjoint bytes; the Gate and Attention
 // phases never overlap in time and share one page-aligned region after them.
 std::vector<Inkling2LoopSteps::Placed> place(const QwenTargetGeometry &g, const Inkling2LoopSchedule &schedule,
                                              bool decode, uint32_t chunks, uint64_t &bytes) {
   const uint64_t hidden = g.hiddenSize, kv = schedule.kvWidth;
   // Whole tiles of GGUF_TILE_COLUMNS columns, those past the KV heads' taps padding.
+static_assert(kChunkRows >= kMixerQueries * ops::MessageGate::kFusedRows,
+              "a prompt chunk's gated rows hold its fused gates' of their most rows");
   const uint64_t taps =
       (uint64_t{g.attentionKvHeads} * schedule.convolutionTaps + GGUF_TILE_COLUMNS - 1) / GGUF_TILE_COLUMNS *
       GGUF_TILE_COLUMNS;

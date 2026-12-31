@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
 import io
 import json
 import os
@@ -18,7 +19,7 @@ from pathlib import Path
 
 from server.images import PIXTRAL_MEAN, PIXTRAL_SIDE, PIXTRAL_STD
 
-from . import assembly, families, gguf, hub, models
+from . import assembly, engram_hash, families, gguf, hub, models
 
 # The tokenizer files an MLX target may supply, linked when present, from
 # its root or, where only it holds a tokenizer.json, from TOKENIZER_COMPAT.
@@ -39,7 +40,22 @@ TIKTOKEN_MODEL = "tiktoken.model"
 # The chat template among TOKENIZER_FILES, which a target that keeps only a
 # tiktoken tokenizer may hold beside it (borrowed_tokenizer).
 CHAT_TEMPLATE = "chat_template.jinja"
-# Where an MLX repository may keep its image processor's configuration.
+# The name prefixes of a safetensors checkpoint's vision tower tensors: MLX's,
+# transformers' (as NVIDIA's Model Optimizer keeps them, and Inkling 2's
+# release its own), transformers' Inkling 2, and DeepSeek-V4.1's.
+VISION_TOWER = (
+    "vision_tower.",
+    "model.visual.",
+    "model.vision_tower.",
+    "vision.",
+    "aligner.",
+    "image_start",
+    "image_newline",
+    "image_end",
+)
+# Where an MLX repository keeps its image processor's configuration: a file of
+# its own, or the image_processor object of processor_config.json, where newer
+# Transformers releases save it.
 PROCESSOR_FILES = ("preprocessor_config.json", "processor_config.json")
 # A draft's own embedding of its mask token (docs/models.md, Drafts).
 DRAFT_MASK_EMBEDDING = "mask_embedding.safetensors"
@@ -248,23 +264,35 @@ def folder_targets(files):
     ]
 
 
-def target_files(target):
-    """The files of a root target as the native loader reads them, in split order."""
+def target_files(target, *, shared_last=False):
+    """The files of a root target (root_targets) as the native loader reads them: its
+    one file, or its split GGUF's parts, all present (with shared_last, all but the
+    last, split_order), in split order. A shared table's part (SHARED_TABLES) lies
+    where the loader finds it, its split GGUF's last part (part_names)."""
     if not target.split or target.files[-1].startswith(SHARED_TABLES):
         return list(target.files)
-    return split_order(target.files, f"the split GGUF {target.name}")
+    return split_order(
+        target.files, f"the split GGUF {target.name}", shared_last=shared_last
+    )
 
 
-def select_gguf(files, variant, sizes=None):
+def select_gguf(files, variant, sizes=None, *, shared_last=False):
     """The files of the GGUF target :VARIANT names, in split order, and whether it was
-    taken by its name's ending; sizes serve the error that lists the targets."""
+    taken by its name's ending; sizes serve the error that lists the targets.
+    :VARIANT names the root target whose name is the model name all of them share,
+    then -VARIANT, then the folder named VARIANT (folder_gguf), then the only root
+    target ending in -VARIANT or, if none does, .VARIANT; a name selects its target
+    by named_target, and anything else is an error listing every target :VARIANT can
+    select, root targets then folders. With shared_last, a split GGUF at the root
+    may lack its last part, which a caller that reads headers finds
+    (shared_last_part)."""
     asked = variant
     files, variant = table_choice(files, variant)
     targets = root_targets(files)
     names = sorted({target.name for target in targets})
     if variant is None:
         if target := named_target(targets, names):
-            return target_files(target), False
+            return target_files(target, shared_last=shared_last), False
         choice = "select a GGUF with OWNER/REPO:VARIANT"
     else:
         words = [name.split("-") for name in names]
@@ -275,7 +303,7 @@ def select_gguf(files, variant, sizes=None):
             if "-".join(own[shared:]).lower() == variant.lower()
         ]
         if target := named_target(targets, exact):
-            return target_files(target), False
+            return target_files(target, shared_last=shared_last), False
         if folder := folder_gguf(files, variant):
             return folder, False
         ending = [
@@ -287,7 +315,7 @@ def select_gguf(files, variant, sizes=None):
             ]
         if target := named_target(targets, ending):
             several = len(names) + len(selectable_folders(files)) > 1
-            return target_files(target), several
+            return target_files(target, shared_last=shared_last), several
         choice = "no single GGUF matches :" + asked
     listed = [t.described(sizes) for t in targets + selectable_folders(files)]
     raise models.ModelError(
@@ -359,9 +387,11 @@ def part_names(names):
     return own
 
 
-def split_order(names, split):
+def split_order(names, split, *, shared_last=False):
     """The files of one split GGUF in split order, each part from 1 to N once, as the
-    engine's findTargetGgufs wants them."""
+    engine's findTargetGgufs wants them; with shared_last, every part but the last
+    (last_part_name), which a variant may lack as its variants share it
+    (shared_last_part). split names the split GGUF in a refusal."""
     matches = {name: SPLIT_NAME.search(name) for name in names}
     for name, match in matches.items():
         if not match:
@@ -386,6 +416,8 @@ def split_order(names, split):
     if len(counts) != 1 or any(not 1 <= n <= count for n, (count, _) in parts.items()):
         raise models.ModelError(f"{split} is incomplete: " + ", ".join(sorted(names)))
     count = counts.pop()
+    if shared_last and count > 1 and set(parts) == set(range(1, count)):
+        return [parts[n][1] for n in range(1, count)]
     if missing := [str(n) for n in range(1, count + 1) if n not in parts]:
         raise models.ModelError(
             f"{split} is incomplete: of its {count} parts it lacks "
@@ -396,6 +428,43 @@ def split_order(names, split):
 
 # A projector's precision is the first of these its tensors hold (read_projector).
 PROJECTOR_TYPES = ("Q4_1", "Q8_0", "F16", "BF16", "F32")
+
+
+def last_part_name(first):
+    """The name under which the last part of the split GGUF whose first
+    part's name is `first` lies beside its other parts in target/, where the
+    native loader finds each by its -0000K-of-0000N name."""
+    match = SPLIT_NAME.search(first)
+    count = match.group(2)
+    return f"{first[: match.start()]}-{count}-of-{count}.gguf"
+
+
+def shared_last_part(repo, names, first):
+    """The root file of repo that is the last part of the split GGUF whose
+    other parts are names (first, the first one's header), as DeepSeek-V4.1's
+    variants share their Engram tables (gguf.last_part): the one root GGUF,
+    neither another split's part nor a projector, whose header says so. Each
+    candidate's header costs a few range requests."""
+    found = []
+    for name in root_ggufs(repo.files):
+        if projector_named(name) or SPLIT_NAME.search(name):
+            continue
+        with repo.open(name) as stream:
+            header = gguf.Metadata(stream, tensors=True)
+        if gguf.last_part(first, header):
+            found.append((name, header))
+    if len(found) != 1:
+        count = first.values.get("split.count")
+        raise models.ModelError(
+            f"{names[0]} is part 1 of {count}; "
+            + (
+                f"no root GGUF of {repo.name} is part {count}"
+                if not found
+                else "several root GGUFs are its last part: "
+                + ", ".join(name for name, _ in found)
+            )
+        )
+    return found[0]
 
 
 def select_vision(repo, family):
@@ -600,7 +669,7 @@ def prepared_tower(target, paths, scratch, text):
 
 def _gguf_target(repo, variant, language_only, scratch):
     sizes = {name: size for name, (size, _) in repo.sizes.items()}
-    names, by_ending = select_gguf(repo.files, variant, sizes)
+    names, by_ending = select_gguf(repo.files, variant, sizes, shared_last=True)
     name = names[0] if len(names) == 1 else f"{len(names)} split files {names[0]} ..."
     _, base = table_choice(repo.files, variant)  # variant without its table's ending
     if by_ending:
@@ -640,6 +709,13 @@ def gguf_target(repo, names, scratch, *, projector=None):
             header = gguf.Metadata(stream, tensors=True, values=first is None)
         (target / link).write_bytes(header.raw)
         first = first or header
+    # A last part the variants share goes beside the others under the name
+    # they imply.
+    if first.values.get("split.count") == len(names) + 1:
+        shared, header = shared_last_part(repo, names, first)
+        last = last_part_name(Path(names[0]).name)
+        files["target/" + last] = shared
+        (target / last).write_bytes(header.raw)
     config = scratch / "config.json"
     config.write_bytes(models.json_bytes(gguf.model_config(first)))
     family = check_headers("gguf", config, target)
@@ -940,7 +1016,15 @@ def _same_floats(stated, expected):
 
 def _validate_processor(config, family):
     """Refuse a processor configuration that asks for other image preparation than
-    family's (server/images.py); nothing reads it later."""
+    family's (server/images.py); nothing reads it later. Splash prepares images one
+    way for each family's tower: patches of its side (Qwen's 16 pixels in two
+    temporal slices, Inkling's 20 in one), merged 2x2 and normalized to [-1, 1].
+    Inkling's processor (transformers' Inkling2ImageProcessor) states a token's side
+    instead, its patches' merged 2x2, and a value it leaves out is its class's
+    default (ImageFormat.defaulted)."""
+    if family.image_format.name == "deepseek41":
+        # DeepSeek-V4.1 视觉预处理参数由 config.json 的 vision_config 固定约定。
+        return
     if family.image_format.name == "inkling":
         # A value left out is the default; temporal_patch_size may be any.
         token = 2 * family.image_format.patch
@@ -1541,7 +1625,11 @@ def publish(
     or with keep_tower return the one there that has its commit's tower."""
     models_root.mkdir(parents=True, exist_ok=True)
     # One record per linked file, however many assembly paths link it.
-    records = _file_records(assembly.recorded(link), set(files.values()))
+    records = _file_records(
+        assembly.recorded(link),
+        set(files.values()),
+        assembly.recorded_files(models_root),
+    )
     # Everything written under the models root is written under the lock.
     with models.installation_lock(models_root):
         # The record of the assembly the link names, which this one replaces.
@@ -1571,6 +1659,14 @@ def publish(
             )
             files = files | derived
             records |= _file_records(previous, derived.values())
+        elif (
+            record["target_format"] == "mlx-affine"
+            and record["family"] == "DeepSeek-V4.1-Flash"
+        ):
+            extras = _deepseek41_safetensors_extras(models_root, files, records)
+            if extras:
+                files = files | extras
+                records |= _file_records(previous, extras.values())
         record["quantizable_weights"] = _weights_auto_changes(
             record["target_format"], files
         )
@@ -1613,10 +1709,62 @@ def _file_record(path, recorded=None):
         raise models.ModelError(f"{path} is gone: run this again") from None
 
 
-def _file_records(previous, paths):
-    """The record of each of paths, keeping the digest previous holds of one unchanged
-    since."""
-    recorded = {}
+def _deepseek41_safetensors_extras(models_root, files, records):
+    """为 DeepSeek-V4.1 原生 safetensors 装配补充 engram_hash.bin、可选 engram-fp8.bin 及默认聊天模板。
+
+    参数：
+        models_root: 模型安装根目录（用于存放内容寻址的派生 engram_hash.bin）。
+        files: 当前装配路径到源文件路径的映射字典。
+        records: 源文件元数据记录字典（包含各源文件的字节数与摘要）。
+    返回值：
+        需要追加并入装配的 {assembly_path: Path} 字典。
+    """
+    extras = {}
+    config_path = Path(files["config.json"])
+    source_dir = config_path.parent
+    if "target/engram_hash.bin" not in files:
+        local_hash = source_dir / engram_hash.ENGRAM_HASH_FILENAME
+        if local_hash.is_file():
+            extras["target/engram_hash.bin"] = local_hash
+        else:
+            tokenizer_path = Path(files["tokenizer/tokenizer.json"])
+            key_material = models.json_bytes(
+                {
+                    "kind": "deepseek41-engram-hash-v1",
+                    "config": records[files["config.json"]]["digest"],
+                    "tokenizer": records[files["tokenizer/tokenizer.json"]]["digest"],
+                    "generator": models.sha256(Path(engram_hash.__file__)),
+                }
+            )
+            key = hashlib.sha256(key_material).hexdigest()
+            derived_hash = (
+                models_root / ".metadata" / key / engram_hash.ENGRAM_HASH_FILENAME
+            )
+            if not derived_hash.is_file():
+                engram_hash.write_engram_hash_file(
+                    config_path, tokenizer_path, derived_hash
+                )
+            extras["target/engram_hash.bin"] = derived_hash
+    packed_engram = source_dir / "engram-fp8.bin"
+    if "target/engram-fp8.bin" not in files and packed_engram.is_file():
+        extras["target/engram-fp8.bin"] = packed_engram
+    if "tokenizer/chat_template.jinja" not in files:
+        has_inline_template = False
+        if "tokenizer/tokenizer_config.json" in files:
+            tc = models.read_json(Path(files["tokenizer/tokenizer_config.json"]))
+            has_inline_template = bool(tc.get("chat_template"))
+        if not has_inline_template:
+            extras["tokenizer/chat_template.jinja"] = (
+                Path(__file__).with_name("deepseek41.jinja").resolve()
+            )
+    return extras
+
+
+def _file_records(previous, paths, known=None):
+    """The record of each of paths (assembly.file_record), keeping the digest previous,
+    an assembly's record or None, holds of one unchanged since, or else the one another
+    assembly records (`known`, by path: assembly.recorded_files)."""
+    recorded = dict(known or {})
     for entry in previous["files"].values() if previous else ():
         recorded[entry["path"]] = entry
     return {
@@ -1652,9 +1800,38 @@ def _changes(installed, family, draft):
     return changes
 
 
+class NoDraft:
+    """The draft source of an installation without a draft (--draft-model
+    none, or a family no draft is released for), whose cycles verify the
+    host's chains alone: no files, and recorded as the draft repository
+    models.NO_DRAFT."""
+
+    name = models.NO_DRAFT
+    revision = None
+    unreachable_reason = None
+    files = frozenset()
+
+    @staticmethod
+    def located(names):
+        """No files of its own, so nothing of a target's is kept for it."""
+        return frozenset()
+
+    @staticmethod
+    def identity():
+        return {"repo": models.NO_DRAFT, "revision": None}
+
+
+NO_DRAFT = NoDraft()
+
+
 def _resolve_draft(family, selection, installed, target):
     """The draft's repository at its commit, by one request where the Hub answered for
-    the target; else the installed one, or one the Hub cache holds."""
+    the target; else the installed one, or one the Hub cache holds; --draft-model
+    none, and a family no draft is released for without --draft-model, install none
+    (NO_DRAFT)."""
+    name = selection.draft_model or family.draft_repo
+    if name is None or name == models.NO_DRAFT:
+        return NO_DRAFT
     recorded = installed and installed["sources"]["draft"]
     asked = target.listed
     if recorded and not asked:
@@ -1765,7 +1942,12 @@ def _whole(draft):
 
 def _draft(target, installed, draft, following=0):
     """The draft's repository and downloaded files by assembly path: draft, or the
-    installed one where draft cannot be fetched."""
+    installed one where draft cannot be fetched (downloaded and checked for the
+    target). following is the bytes of the downloads after it
+    (Repository.download's reserve). An installation without a draft has no files of
+    one."""
+    if draft is NO_DRAFT:
+        return draft, {}
     family = target.family
     recorded = installed and installed["sources"]["draft"]
     if draft.identity() != recorded:
@@ -1788,10 +1970,37 @@ def _at(repo):
     return f"{repo.name}@{repo.revision[:12]}" if repo.revision else repo.name
 
 
+def dspark_files(repo, target, following=0):
+    """The DSpark draft in repo for target's family, downloaded, by assembly
+    path: the one dspark*.gguf file at the root of the repository, or the
+    --draft-model GGUF itself. The engine checks it against the target when
+    the model loads (runtime/model/DSpark.hpp readDSparkLayout); following is
+    the bytes of the downloads after it (Repository.download's reserve)."""
+    found = sorted(
+        name
+        for name in repo.files
+        if "/" not in name
+        and name.lower().startswith("dspark")
+        and name.lower().endswith(".gguf")
+    )
+    if repo.revision is None and len(repo.files) == 1:
+        found = sorted(repo.files)
+    if len(found) != 1:
+        held = f": {', '.join(found)}" if found else ""
+        raise models.ModelError(
+            f"{repo.name} does not hold one DSpark GGUF for {target.family.name}"
+            f" (dspark*.gguf at its root{held})"
+        )
+    downloaded = repo.download(set(found), reserve=following)
+    return {"draft/" + name: path for name, path in downloaded.items()}
+
+
 def draft_files(repo, target, following=0):
     """The DFlash2 draft in repo, downloaded, by assembly path; its weights only once
     the engine accepts its configuration."""
     family = target.family
+    if family.dspark:
+        return dspark_files(repo, target, following)
     try:
         if "config.json" not in repo.files:
             raise models.ModelError("no config.json")

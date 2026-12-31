@@ -4,6 +4,7 @@
 #include "metal/abi/DenseAttention.h"
 #include "metal/abi/Vision.h"
 #include "ops/BufferExtent.hpp"
+#include "ops/DeepSeek41Vision.hpp"
 #include "ops/DenseAttention.hpp"
 #include "ops/InklingVision.hpp"
 #include "ops/MuseGlimmerVision.hpp"
@@ -119,8 +120,9 @@ ScratchArena::ScratchArena(metal::MetalBackend &backend, std::span<const uint64_
 uint64_t ImageEncoder::scratchBytes(const VisionLayout &layout, uint32_t maximumPatches) {
   if (layout.tower == VisionTower::MuseGlimmer) return MuseGlimmerVision::scratchBytes(layout, maximumPatches);
   if (layout.tower == VisionTower::Pixtral) return PixtralVision::scratchBytes(layout, maximumPatches);
-  return layout.tower == VisionTower::Inkling ? InklingVision::scratchBytes(layout, maximumPatches)
-                                              : Vision::scratchBytes(layout, maximumPatches);
+  if (layout.tower == VisionTower::Inkling) return InklingVision::scratchBytes(layout, maximumPatches);
+  if (layout.tower == VisionTower::DeepSeek41) return DeepSeek41Vision::scratchBytes(layout, maximumPatches);
+  return Vision::scratchBytes(layout, maximumPatches);
 }
 
 std::shared_ptr<ImageEncoder> ImageEncoder::make(metal::MetalBackend &backend, const VisionWeights &model,
@@ -131,6 +133,8 @@ std::shared_ptr<ImageEncoder> ImageEncoder::make(metal::MetalBackend &backend, c
     return std::make_shared<MuseGlimmerVision>(backend, model, maximumPatches);
   if (model.layout.tower == VisionTower::Pixtral)
     return std::make_shared<PixtralVision>(backend, model, maximumPatches);
+  if (model.layout.tower == VisionTower::DeepSeek41)
+    return std::make_shared<DeepSeek41Vision>(backend, model, maximumPatches);
   return std::make_shared<Vision>(backend, model, maximumPatches);
 }
 
@@ -142,9 +146,11 @@ void ImageEncoder::preparePipelines(metal::MetalBackend &backend, const VisionWe
   const std::shared_ptr<ImageEncoder> encoder = make(backend, model, static_cast<uint32_t>(grid.patches()));
   const MetalBuffer pixels =
       backend.allocateBuffer(grid.pixelBytes(model.layout.patchSize), metal::BufferStorage::Shared, "image pixels");
+  // 按语言模型占位 token 数分配：DeepSeek-V4.1 含首尾及行尾边界符，多于合并后的 token。
+  const uint64_t embeddingBytes = uint64_t{grid.tokensFor(model.layout.tower == VisionTower::DeepSeek41)} *
+                                   model.layout.outputHiddenSize * kBf16Bytes;
   const MetalBuffer embeddings =
-      backend.allocateBuffer(uint64_t{grid.mergedTokens()} * model.layout.outputHiddenSize * kBf16Bytes,
-                             metal::BufferStorage::Private, "image embeddings");
+      backend.allocateBuffer(embeddingBytes, metal::BufferStorage::Private, "image embeddings");
   CommandGraph graph;
   graph.prepareAlternates();
   encoder->encode(graph, grid, pixels, embeddings, {0, model.layout.depth});

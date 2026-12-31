@@ -757,7 +757,7 @@ double checkTreeRows(const Case &data, const Staging &staging, std::span<const T
 void checkTreeVerify(metal::MetalBackend &backend, kv::Format format, bool int8Queries, ops::AttentionVariant variant,
                      std::span<const uint32_t> histories) {
   constexpr uint32_t kRows = SPLASH_TARGET_VERIFY_ROWS;
-  static_assert(kRows == 2 * kv::kAttentionTileRows, "a block of two tiles");
+  static_assert(kRows % kv::kAttentionTileRows == 0, "a block of whole tiles");
   const auto count = uint32_t(histories.size());
   const Case data = makeCase(backend, format, int8Queries, variant, count, kRows, {histories.begin(), histories.end()});
   std::array<Tree, 4> trees;

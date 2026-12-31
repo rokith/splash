@@ -53,6 +53,15 @@ template <> struct Eight<bfloat> {
   float operator[](uint i) const { return float(as_type<bfloat2>(pairs[i / 2])[i % 2]); }
   Eight values() const { return *this; }
 };
+// FP16 权重（DeepSeek-V4.1 的 FP16 隐投影）：8 个 half 读成 4 个 uint，再逐个转 fp32。
+template <> struct Eight<half> {
+  uint4 pairs;
+  static Eight load(device const uchar *row, uint k, bool inside) {
+    return {inside ? *reinterpret_cast<device const uint4 *>(row + ulong(k) * 2) : uint4(0)};
+  }
+  float operator[](uint i) const { return float(as_type<half2>(pairs[i / 2])[i % 2]); }
+  Eight values() const { return *this; }
+};
 template <> struct Eight<float> {
   float4 low, high;
   static Eight load(device const uchar *row, uint k, bool inside) {
@@ -165,6 +174,9 @@ GGUF_FLOAT_KERNEL(gguf_float_f32_bf16, float, bfloat)
 GGUF_FLOAT_KERNEL(gguf_float_f32_f32, float, float)
 GGUF_FLOAT_KERNEL(gguf_float_bf16_bf16, bfloat, bfloat)
 GGUF_FLOAT_KERNEL(gguf_float_bf16_f32, bfloat, float)
+// FP16 权重（DeepSeek-V4.1 的 FP16 隐投影）：与 bf16 同一实现，仅权重元素类型不同。
+GGUF_FLOAT_KERNEL(gguf_float_f16_bf16, half, bfloat)
+GGUF_FLOAT_KERNEL(gguf_float_f16_f32, half, float)
 // A decode step's few rows (ops/Lora.hpp): one 8-row fragment a threadgroup, one K part a simdgroup.
 #define GGUF_FLOAT_FEW_KERNEL(Name, W, T)                                                                      \
   [[max_total_threads_per_threadgroup(32 * GGUF_FLOAT_FEW_SPLITS)]] kernel void Name(                          \
@@ -374,6 +386,9 @@ GGUF_FLOAT_NA_KERNEL(gguf_float_na_f32_f32, float, float)
   }
 GGUF_FLOAT_NA_BF16_KERNEL(gguf_float_na_bf16_bf16, bfloat)
 GGUF_FLOAT_NA_BF16_KERNEL(gguf_float_na_bf16_f32, float)
+// FP16 权重走神经加速器：先走通用 NA 分支（权重按 3 段 bf16 精确拆分）。
+GGUF_FLOAT_NA_KERNEL(gguf_float_na_f16_bf16, half, bfloat)
+GGUF_FLOAT_NA_KERNEL(gguf_float_na_f16_f32, half, float)
 #undef GGUF_FLOAT_NA_BF16_KERNEL
 #define GGUF_FLOAT_NA_NATIVE(f, F) GGUF_FLOAT_NA_KERNEL(gguf_float_na_##f##_f32, Native<F>, float)
 GGUF_QUANTIZED_EMBEDDING_FORMATS(GGUF_FLOAT_NA_NATIVE)

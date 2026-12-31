@@ -84,6 +84,8 @@ struct ProjectionShape final {
   // oQh segments, whose input rotation covers blocks of rotationBlock inputs.
   bool trellis = false;
   uint32_t rotationBlock = 0;
+  // 是否包含 Q8_0 量化段（用于 Apple10+ Ultra 预填充区分 Q8_0 32 组双倍折叠开销与 af4/5/8g64 64 组单折叠）。
+  bool hasQ80 = false;
   auto operator<=>(const ProjectionShape &) const = default;
 };
 
@@ -117,7 +119,7 @@ struct QuantizedSegment final {
   [[nodiscard]] static QuantizedSegment planes(uint32_t formatId, uint32_t outputSize, uint32_t inputSize,
                                                metal::MetalBuffer plane0, metal::MetalBuffer plane1,
                                                metal::MetalBuffer meta);
-  // F32 or BF16 values, or whole native blocks of a quantized format; throws for any other formatId.
+  // F32, BF16 or F16 values, or whole native blocks of a quantized format; throws for any other formatId.
   [[nodiscard]] static QuantizedSegment rows(uint32_t formatId, uint32_t outputSize, uint32_t inputSize,
                                              metal::MetalBuffer rows);
   [[nodiscard]] static QuantizedSegment floats(uint32_t outputSize, uint32_t inputSize, metal::MetalBuffer values) {
@@ -150,7 +152,7 @@ struct QuantizedSegment final {
   [[nodiscard]] bool isFloat() const noexcept { return layout == Layout::Rows; }
   // Rows of a quantized format, which the float projection decodes.
   [[nodiscard]] bool quantizedRows() const noexcept {
-    return isFloat() && formatId != kFloat32 && formatId != GGUF_FMT_BF16;
+    return isFloat() && formatId != kFloat32 && formatId != GGUF_FMT_BF16 && formatId != GGUF_FMT_F16;
   }
   // Only valid for a GGUF_FMT_* format.
   [[nodiscard]] QuantFormat format() const noexcept { return quant_planes(kernelFormat()); }
@@ -226,9 +228,12 @@ public:
               .rotationBlock = rotation.block};
     }
     const Projection *self = this;
+    // Q8_0 segments, which Apple10+ Ultra's prefill plans fold apart (KernelSelection).
+    bool hasQ80 = false;
+    for (const QuantizedSegment &s : weights_.segments) hasQ80 = hasQ80 || s.formatId == GGUF_FMT_Q80;
     return {.outputSize = outputSize, .inputSize = inputSize, .rotated = static_cast<bool>(rotation),
             .formats = segmentFormats(std::span(&self, 1)), .planOutputs = planOutputs_,
-            .loraValues = lora.values(), .float32Output = destination == FloatOutput::Float32};
+            .loraValues = lora.values(), .float32Output = destination == FloatOutput::Float32, .hasQ80 = hasQ80};
   }
 
   // Projections of one input as one projection of their outputs side by side, planned as one of them alone, so that

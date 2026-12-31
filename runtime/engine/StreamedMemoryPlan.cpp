@@ -18,8 +18,11 @@ constexpr uint64_t kResidentAllowanceTokens = 65'536;
 // The pages before its open page that a Spill request keeps Full, since a decode reads its latest blocks most.
 constexpr uint32_t kSpillWindowPages = 64;
 
-// Every context holds its speculative rows too.
-uint64_t kvTokens(uint64_t tokens) noexcept { return tokens + model::ExecutionLimits::speculativeScratchTokens; }
+uint64_t pagesOf(uint64_t tokens) noexcept { return (tokens + kv::kPageTokens - 1) / kv::kPageTokens; }
+
+// The KV of a context of `tokens` tokens holds its speculative rows too: a
+// lane's verify block's past its last position (StreamedMemoryInputs::verifyRows).
+uint64_t kvTokens(const StreamedMemoryInputs &in, uint64_t tokens) noexcept { return tokens + in.verifyRows - 1; }
 
 // In whole extents, the worst case over the extent sizes: the plan is made before the pool picks one.
 uint64_t extentsBytes(const kv::Layout &layout, uint64_t pages, uint64_t pageBytes) {
@@ -40,12 +43,14 @@ std::optional<Part> resolve(const StreamedPart &part, std::string_view option, s
   const uint64_t bytes = part.setting.bytes;
   switch (part.setting.mode) {
   case StreamedSetting::Mode::Auto:
-    if (part.minimumBytes < part.allBytes) return Part{part.minimumBytes, part.allBytes, true, false};
+    // A part that only streams (DeepSeek-V4.1's Engram tables) is never off.
+    if (part.minimumBytes < part.allBytes || part.streamsOnly)
+      return Part{part.minimumBytes, part.allBytes, true, part.streamsOnly};
     [[fallthrough]];
   case StreamedSetting::Mode::Off:
     return Part{part.allBytes, part.allBytes, false, false};
   case StreamedSetting::Mode::Size:
-    if (bytes >= part.allBytes) return Part{part.allBytes, part.allBytes, false, false};
+    if (bytes >= part.allBytes) return Part{part.allBytes, part.allBytes, false, part.streamsOnly};
     if (bytes < part.minimumBytes) {
       error = std::string(option) + " of " + std::to_string(bytes / kMiB) + " MiB is less than its smallest store, " +
               std::to_string((part.minimumBytes + kMiB - 1) / kMiB) + " MiB";
@@ -72,10 +77,10 @@ struct SpillFloors final {
   uint64_t indexRunwayBytes = 0;
 
   [[nodiscard]] uint64_t stagingBytes(uint64_t tokens, uint32_t buffers) const {
-    return buffers * extentsBytes(in.kvLayout, kv::pagesOf(kvTokens(tokens)), in.kvLayout.bytesPerLayerPage());
+    return buffers * extentsBytes(in.kvLayout, pagesOf(kvTokens(in, tokens)), in.kvLayout.bytesPerLayerPage());
   }
   [[nodiscard]] uint64_t bytes(uint64_t tokens, uint32_t buffers) const {
-    return geometry.spillFloorBytes(kvTokens(tokens)) + kvTokens(tokens) * model::kLookupIndexTokenBytes +
+    return geometry.spillFloorBytes(kvTokens(in, tokens)) + kvTokens(in, tokens) * model::kLookupIndexTokenBytes +
            indexRunwayBytes + readerTableBytes(in, hotFloorBytes, buffers) +
            std::max(stagingBytes(tokens, buffers), hotFloorBytes);
   }
@@ -217,7 +222,7 @@ StreamedMemoryResult planParts(const StreamedMemoryInputs &in, const Part &exper
   const auto floorBlocks = [&](bool streaming) { return kvWindowFloorBlocks(layout, streaming ? in.groupPages : 0); };
   // The KV of one request of `tokens` tokens, in the whole extents of a pool of its own.
   const auto poolPages = [&](uint64_t tokens, bool streaming) {
-    const uint64_t pages = kvBlockPages(layout, kv::pagesOf(kvTokens(tokens)), floorBlocks(streaming));
+    const uint64_t pages = kvBlockPages(layout, pagesOf(kvTokens(in, tokens)), floorBlocks(streaming));
     uint64_t budget = pages;
     while (kvCapacityPagesFor(layout, budget) < pages) ++budget;
     return budget;
@@ -263,7 +268,10 @@ StreamedMemoryResult planParts(const StreamedMemoryInputs &in, const Part &exper
                           runwayBytes + static_cast<uint64_t>(allowance(false)) + left - above >=
                               poolBytes(in.windowTokens, false);
   const uint64_t rows = std::min(left, tableLoads ? above : static_cast<uint64_t>(tableShare));
-  const bool rowsStream = table.automatic && table.charged + rows < table.all;
+  // A table that only streams (DeepSeek-V4.1's Engram tables) loads through a store of its rows: where those rows
+  // complete it, that store is all of it, where a table the file backs loads whole and charges nothing.
+  const bool rowsStream = table.automatic && (table.charged + rows < table.all ||
+                                              (table.streams && table.charged + rows == table.all));
   plan.tableBytes = rowsStream ? table.charged + rows : table.streams ? table.charged : 0;
   left -= rows;
   // The second staging buffer, if what is left holds it.

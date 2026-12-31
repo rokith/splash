@@ -87,11 +87,25 @@ UNUSABLE = {
         "--strict-thinking",
         "--loop-adapter",
     },
+    "DeepSeek-V4.1-Flash": {
+        "--state-format",
+        "--cached-states",
+        "--sparse-kv-memory",
+        "--disable-ane",
+        "--recalibrate-ane",
+        # The family runs no looped adapter's passes.
+        "--loop-adapter",
+    },
 }
-# The native window, and the most past it, with YaRN or as validated.
+# The context each family's models serve: their native window, and the most
+# past it, with YaRN, which stretches only the Qwen families'. Flint,
+# Inkling-2-Mini and DeepSeek-V4.1-Flash serve their native windows alone
+# (Inkling 2's up to the 1010000 it was validated at); Qwen4-35B-A3B's native
+# window is the runtime's KV ceiling, without YaRN.
 CONTEXT = {
     "Flint": (262144, 262144),
     "Inkling-2-Mini": (1010000, 1010000),
+    "DeepSeek-V4.1-Flash": (1048576, 1048576),
     "Qwen4-35B-A3B": (1048576, 1048576),
     "Muse-Glimmer-1.5-30B": (1048576, 1048576),
     "NemoChonk-Nano-95B-A7B": (1048576, 1048576),
@@ -144,6 +158,10 @@ class OptionReportTests(unittest.TestCase):
         # The sampling a request gets, which the app's fields show.
         self.assertEqual(
             report["Inkling-2-Mini"]["sampling"],
+            {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.0},
+        )
+        self.assertEqual(
+            report["DeepSeek-V4.1-Flash"]["sampling"],
             {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.0},
         )
         self.assertEqual(

@@ -884,6 +884,92 @@ void checkDenseTarget(MetalBackend &backend, const std::filesystem::path &direct
   }
 }
 
+// A DeepSeek-V4.1 target read from a GGUF through the production loader
+// (model/DeepSeek41.cpp) in the order the planner lays its images out
+// (GgufImage.cpp DeepSeek41Gguf): each layer's parts of its roles alone, its
+// output groups block projections of their own, its compressor's and
+// indexer's projections into fp32, of BF16 or Q8_0 (`qsa`) rows as stored
+// (in `qsaFormat`), its compressor's gate of them or of `gate` rows (in
+// `gateFormat`), which the float projection runs, its Engram gate's F32
+// weights, the head's logits into fp32 and the Engram hash the metadata states, each
+// Engram layer's offsets from its first row in the tables. The loader reads
+// every section of every image, or throws.
+void checkDeepSeekTarget(MetalBackend &backend, const std::filesystem::path &directory, uint32_t qsa,
+                         uint32_t qsaFormat, std::optional<uint32_t> gate = {}, uint32_t gateFormat = GGUF_FMT_COUNT) {
+  if (!gate) gateFormat = qsaFormat;
+  const model::QwenTargetDimensions g = deepseekGeometry();
+  const model::DeepSeek41Layout layout{model::QwenHybridLayout{g, "DeepSeek-V4.1-Flash"}};
+  const model::DeepSeek41Dimensions &d = layout.deepseek;
+  const std::vector<Tensor> tensors = deepseekTensors(g, qsa, gate);
+  const auto target = directory / ("deepseek41-" + std::string(model::ggmlTypeTraits(qsa)->name) +
+                                   (gate ? "-" + std::string(model::ggmlTypeTraits(*gate)->name) : ""));
+  // The rows of a compressor or indexer projection as stored, into fp32.
+  const auto qsaRows = [&](const ops::Projection &projection, uint32_t format) {
+    const auto &segments = projection.blocks().segments;
+    return projection.destination == ops::FloatOutput::Float32 && segments.size() == 1 &&
+           segments.front().isFloat() && segments.front().formatId == format;
+  };
+  std::filesystem::create_directory(target);
+  splash::test::writeFile(target / "target.gguf", test_gguf::file(deepseekMetadata(g), tensors));
+  model::WeightImages images(backend, "fixture");
+  model::GgufTargetLoader files(backend, images, model::findTargetGgufs(target), layout.ggufArchitecture, layout);
+  const model::DeepSeek41Weights weights = model::loadDeepSeek41Weights(backend, layout, files);
+  check(weights.layers.size() == layout.layers, "DeepSeek-V4.1 target: every layer");
+  const uint32_t hidden = layout.hiddenSize, latent = layout.attentionHeadDimension;
+  for (uint32_t index = 0; index < weights.layers.size(); ++index) {
+    const model::DeepSeek41LayerWeights &layer = weights.layers[index];
+    const std::string at = "DeepSeek-V4.1 target layer " + std::to_string(index) + ": ";
+    const auto has = [&](uint64_t layers) { return model::DeepSeek41Dimensions::has(layers, index); };
+    check(bool(layer.engram) == has(d.engramLayers) && bool(layer.compressor) == has(d.compressorLayers) &&
+              (!layer.compressor || bool(layer.compressor->gate) == has(d.pairedLayers)) &&
+              bool(layer.indexer) == has(d.indexerLayers),
+          at + "the parts of its roles alone");
+    check(blockProjection(layer.queryA, d.queryRank, hidden, {d.queryRank}) &&
+              blockProjection(layer.queryB, layout.attentionWidth, d.queryRank, {layout.attentionWidth}) &&
+              blockProjection(layer.kv, latent, hidden, {latent}) && layer.queryNorm.float32 && layer.kvNorm.float32,
+          at + "query latent, queries and latent block projections with F32 norms");
+    bool groups = layer.outputA.size() == d.outputGroups;
+    for (const ops::Projection &group : layer.outputA)
+      groups = groups && blockProjection(group, d.outputRank, d.groupWidth(layout.attentionWidth), {d.outputRank});
+    check(groups && blockProjection(layer.outputB, hidden, d.outputGroups * d.outputRank, {hidden}),
+          at + "output groups block projections of their own, then theirs");
+    if (layer.compressor)
+      check(qsaRows(layer.compressor->kv, qsaFormat) && layer.compressor->kv.outputSize == latent &&
+                (!layer.compressor->gate || qsaRows(*layer.compressor->gate, gateFormat)) &&
+                qsaRows(layer.compressor->indexKey, qsaFormat) && layer.compressor->indexKey.inputSize == latent,
+            at + "compressor and index key rows as stored into fp32");
+    if (layer.indexer)
+      check(qsaRows(layer.indexer->query, qsaFormat) && qsaRows(layer.indexer->weights, qsaFormat) &&
+                layer.indexer->query.outputSize == d.indexerHeads * d.indexerHeadDimension &&
+                layer.indexer->weights.outputSize == d.indexerHeads,
+            at + "indexer queries and head weights rows as stored into fp32");
+    if (layer.engram)
+      check(blockProjection(layer.engram->kv, (MHC_STREAMS + 1) * hidden, d.engramWidth(), {(MHC_STREAMS + 1) * hidden}) &&
+                layer.engram->gate.sizeBytes() == uint64_t{MHC_STREAMS} * hidden * 4,
+            at + "Engram projection of its gathered rows into a key per stream and a value, and F32 gate weights");
+    check(layer.attentionMix.fn.sizeBytes() == uint64_t{MHC_MIXES} * MHC_STREAMS * hidden * 4 &&
+              layer.ffnMix.base.sizeBytes() == MHC_MIXES * 4 &&
+              layer.ffn.selectionBias.sizeBytes() == uint64_t{layout.experts} * 4 &&
+              layer.sinks.sizeBytes() == uint64_t{layout.attentionQueryHeads} * 4,
+          at + "F32 mixes, sinks and router bias");
+  }
+  check(weights.finalNorm.float32 && weights.logitsProjection.destination == ops::FloatOutput::Float32 &&
+            blockProjection(weights.logitsProjection, layout.vocabularySize, hidden, {layout.vocabularySize}),
+        "DeepSeek-V4.1 target: F32 final norm and fp32 logits");
+  // Heads 0 to 3 are the first Engram layer's, from row 0; heads 4 to 7 the
+  // second's, from the first's 1009 + 1012 + 1015 + 1018 rows on.
+  const model::EngramHashTables hash = weights.engramHash();
+  check(hash.tokenMap.size() == layout.vocabularySize && hash.tokenMap[5] == 26 && hash.multipliers.size() == 6 &&
+            hash.multipliers[1] == (int64_t{1} << 40) + 3 && hash.primes.size() == 8 && hash.primes[7] == 1030 &&
+            hash.offsets.size() == 8 && hash.offsets[2] == 1009 + 1012 && hash.offsets[4] == 0 &&
+            hash.offsets[5] == 1021 && weights.engramFirstRows == std::vector<uint32_t>{0, 4054} && hash.layers == 2 &&
+            hash.ngram == d.engramNgram && hash.heads == d.engramHeads,
+        "DeepSeek-V4.1 target: the Engram hash the metadata states, each layer's offsets from its first row");
+}
+
+// The tensor data section's offset in the executor's source file: not zero,
+// so reads must add it.
+
 // Norms of their stated epsilons, heads and their norms half split, and logits scaled by their multiplier.
 void checkMuseGlimmerTarget(MetalBackend &backend, const std::filesystem::path &directory) {
   const model::MuseGlimmerLayout layout = museGlimmerLayout(256, 256, 256);
@@ -2806,6 +2892,82 @@ void checkNemoChonk(MetalBackend &backend, const std::filesystem::path &director
         "NemoChonk target: the rows of its streamed token table, from a GGUF and from a checkpoint");
 }
 
+// 功能：验证 DSpark 草稿词表头使用的 BF16 -> 有损 MXFP4 / MXFP8 行量化与 GPU 平面重排（含全零块、极小值、饱和边界与半块交错 nibble）。
+// 参数：backend Metal 后端；directory 临时测试目录。
+// 返回值：无（通过 check 记录断言结果）。
+void checkLossyMxfpFloat16(MetalBackend &backend, const std::filesystem::path &directory) {
+  constexpr uint32_t kRows = 64, kCols = 64;
+  std::mt19937 rng(0xD541);
+  std::normal_distribution<float> dist(0.0f, 1.25f);
+  std::vector<float> original(kRows * kCols, 0.0f);
+  // 第 0 行全零；第 1 行极小次正规值；第 2 行跨多个数量级（测试 ±448 / ±6 边界不溢出为 NaN）；其余行为高斯随机 BF16。
+  for (uint32_t c = 0; c < kCols; ++c) {
+    original[1 * kCols + c] = std::ldexp(float((c % 7) + 1), -126);
+    original[2 * kCols + c] = (c & 1 ? -1.0f : 1.0f) * (c < 32 ? 475.0f - float(c) * 3.0f : 7.25f - float(c - 32) * 0.2f);
+  }
+  for (uint32_t r = 3; r < kRows; ++r)
+    for (uint32_t c = 0; c < kCols; ++c) original[r * kCols + c] = dist(rng);
+
+  std::vector<uint8_t> rawFloats(original.size() * 4);
+  for (size_t i = 0; i < original.size(); ++i) {
+    const float bf = float(__bf16(original[i]));
+    original[i] = bf;
+    std::memcpy(rawFloats.data() + 4 * i, &bf, 4);
+  }
+  const std::vector<uint8_t> bf16Bytes = bfloat16Halves(rawFloats);
+  const auto srcPath = directory / "lossy-mxfp-bf16.bin";
+  std::vector<uint8_t> fileBytes(kSourceOffset, 0);
+  fileBytes.insert(fileBytes.end(), bf16Bytes.begin(), bf16Bytes.end());
+  splash::test::writeFile(srcPath, fileBytes);
+  model::WeightSource source(srcPath);
+  source.setDataOffset(kSourceOffset);
+
+  for (const Fmt fmt : {MXFP8, MXFP4}) {
+    const QuantFormat &qf = kQuantFormats[fmt];
+    model::gguf::TensorRows stored{"dspark.lm_head", qf.ggml_type, 0, kRows,
+                                   model::ggufRowBytes(qf, kCols), {}, &source};
+    stored.origin = model::gguf::RowOrigin::QuantizedFloat16;
+    stored.fileType = model::ggml::kBF16;
+    stored.fileRowBytes = kCols * 2;
+    stored.lossyFloat16 = true;
+
+    model::gguf::ImageBuilder builder("dspark-lm-head.bin", 4u, 2u, false);
+    model::gguf::Repack rep = builder.planes(fmt, kRows, kCols, "dspark.lm_head");
+    rep.sources.push_back(stored);
+    builder.repack(rep);
+    const model::gguf::Image plan = builder.finish();
+
+    std::vector<uint8_t> native(kRows * stored.rowBytes);
+    model::readRepackRows(plan.repacks[0], 0, kRows, native.data());
+    std::vector<float> decoded;
+    const Packed expected = repack(fmt, native, kRows, kCols, &decoded);
+
+    const splash::metal::MetalBuffer image =
+        backend.allocateBuffer(plan.bytes, splash::metal::BufferStorage::Shared, "lossy-mxfp");
+    model::writeGgufImage(backend, image, plan);
+    const auto *imgBytes = static_cast<const uint8_t *>(image.contents());
+    const bool planesMatch =
+        std::memcmp(imgBytes + plan.repacks[0].plane0, expected.w0.data(), expected.w0.size()) == 0 &&
+        std::memcmp(imgBytes + plan.repacks[0].meta, expected.meta.data(), expected.meta.size()) == 0;
+
+    bool allFinite = true, zeroOk = true;
+    for (uint32_t c = 0; c < kCols; ++c) zeroOk &= decoded[c] == 0.0f;
+    double errSq = 0.0, refSq = 0.0;
+    for (size_t i = 0; i < decoded.size(); ++i) {
+      allFinite &= std::isfinite(decoded[i]);
+      if (i >= 3 * kCols) {
+        const double diff = double(decoded[i]) - double(original[i]);
+        errSq += diff * diff;
+        refSq += double(original[i]) * double(original[i]);
+      }
+    }
+    const double relRmse = std::sqrt(errSq / std::max(refSq, 1e-12));
+    const double bound = fmt == MXFP8 ? 0.06 : 0.22;
+    check(planesMatch && allFinite && zeroOk && relRmse < bound,
+          std::string("lossy BF16 -> ") + fmtName(fmt) + " repack matches reference planes and stays within RMSE bound");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2822,6 +2984,7 @@ int main(int argc, char **argv) {
     checkMxfp8Blocks();
     // First of the GPU's, so that the peak allocation it checks against is its own.
     checkExecutor(backend, directory.path());
+    guarded("lossy BF16 -> MXFP4/MXFP8 repack", [&] { checkLossyMxfpFloat16(backend, directory.path()); });
     guarded("a load that fails mid-image", [&] { checkFailedLoad(backend, directory.path()); });
     guarded("preparation of the dense target", [&] { checkDense(backend, directory.path(), hashes); });
     guarded("preparation of the MoE target", [&] { checkMoe(backend, directory.path(), hashes); });
@@ -2843,6 +3006,13 @@ int main(int argc, char **argv) {
     guarded("the target loader on Muse Glimmer", [&] { checkMuseGlimmerTarget(backend, directory.path()); });
     guarded("Muse Glimmer's checkpoints", [&] { checkMuseGlimmerCheckpoints(backend, directory.path()); });
     guarded("oQh compact images", [&] { checkOqhImage(backend, directory.path()); });
+    guarded("the DeepSeek-V4.1 target loader",
+            [&] { checkDeepSeekTarget(backend, directory.path(), model::ggml::kBF16, GGUF_FMT_BF16); });
+    guarded("the DeepSeek-V4.1 target loader, Q8_0 compressors and indexers",
+            [&] { checkDeepSeekTarget(backend, directory.path(), model::ggml::kQ8_0, GGUF_FMT_Q80); });
+    guarded("the DeepSeek-V4.1 target loader, a Q5_K compressor gate", [&] {
+      checkDeepSeekTarget(backend, directory.path(), model::ggml::kQ8_0, GGUF_FMT_Q80, kQ5_K, GGUF_FMT_Q5K);
+    });
     guarded("MLX sources", [&] { checkMlxSources(backend, directory.path(), argv[3]); });
     guarded("NVFP4 and FP8 sources", [&] { checkFloatSources(backend, directory.path()); });
     guarded("block-scaled FP8 sources", [&] { checkBlockFp8Sources(backend, directory.path()); });

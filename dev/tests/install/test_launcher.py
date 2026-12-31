@@ -1233,9 +1233,108 @@ class LauncherTests(unittest.TestCase):
                 with self.subTest(value=value):
                     self.assertIn(
                         "argument --draft-model: must be a local DFlash2 draft "
-                        "directory or a Hugging Face repository ID",
+                        "directory, a local DSpark GGUF, a Hugging Face repository ID",
                         self.misused(*SERVE, "--draft-model", value),
                     )
+                    # A start refused at its command line installs nothing.
+                    with (
+                        mock.patch.object(launcher, "_ensure_installed") as install,
+                        mock.patch("sys.stderr", io.StringIO()),
+                        self.assertRaises(SystemExit) as failed,
+                    ):
+                        launcher.main([*SERVE, "--draft-model", value])
+                    self.assertEqual(failed.exception.code, 2)
+                    install.assert_not_called()
+
+    def test_packaged_serve_never_invokes_make_or_system_python(self):
+        with (
+            mock.patch.object(launcher.paths, "PACKAGED", True),
+            mock.patch.object(
+                launcher.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess([], 0),
+            ) as run,
+            mock.patch.object(launcher, "_run_held", return_value=0) as run_held,
+        ):
+            launcher._ensure_installed(selection(launcher.paths.MODELS))
+        (check,) = (call.args[0] for call in run.call_args_list)
+        command = run_held.call_args.args[0]
+        self.assertEqual(check, [str(launcher.paths.BINARY), "device-check"])
+        self.assertEqual(command[0], str(launcher.paths.PYTHON))
+        self.assertIn("prepare", command)
+        self.assertNotIn("make", command)
+
+    def test_python_programs_write_bytecode_only_as_the_launcher_does(self):
+        # A runtime inside a signed app must not gain __pycache__ folders: a
+        # launcher run with -B or PYTHONDONTWRITEBYTECODE gives the installer
+        # and the server PYTHONDONTWRITEBYTECODE (the server's PDF workers,
+        # started with no environment, have -B of their own).
+        for flag in (False, True):
+            with (
+                self.subTest(dont_write_bytecode=flag),
+                tempfile.TemporaryDirectory() as temporary,
+            ):
+                runtime = Path(temporary)
+                os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
+                seen = {}
+
+                def install(selection):
+                    seen["installer"] = os.environ.get("PYTHONDONTWRITEBYTECODE")
+
+                with (
+                    mock.patch.object(launcher.sys, "dont_write_bytecode", flag),
+                    mock.patch.object(launcher, "RUNTIME_DIR", runtime),
+                    mock.patch.object(launcher.socket, "socket"),
+                    mock.patch.object(
+                        launcher, "_ensure_installed", side_effect=install
+                    ),
+                    mock.patch.object(
+                        launcher.model_artifacts,
+                        "selection_link",
+                        return_value=runtime / "selected",
+                    ),
+                    mock.patch.object(launcher.os, "execve") as execute,
+                ):
+                    launcher.main(["serve", "--model", MODEL_ID])
+                argv, environment = execute.call_args.args[1:]
+                expected = "1" if flag else None
+                self.assertEqual(seen, {"installer": expected})
+                self.assertEqual(environment.get("PYTHONDONTWRITEBYTECODE"), expected)
+                self.assertNotIn("-B", argv)
+
+    def test_a_packaged_runtimes_programs_read_no_user_site_packages(self):
+        # The bundled Python reads them ahead of the runtime's pinned
+        # packages; the installer and the server do not inherit the -s the
+        # commands run the launcher with. A checkout's .venv reads none.
+        for packaged in (False, True):
+            with self.subTest(packaged=packaged):
+                os.environ.pop("PYTHONNOUSERSITE", None)
+                # Parsed as a checkout: a packaged parser reads its version
+                # from release.json.
+                args = launcher.parse_args(["serve", "--model", MODEL_ID])
+                seen = {}
+
+                def install(selection):
+                    seen["installer"] = os.environ.get("PYTHONNOUSERSITE")
+
+                with (
+                    mock.patch.object(launcher.paths, "PACKAGED", packaged),
+                    mock.patch.object(launcher.socket, "socket"),
+                    mock.patch.object(
+                        launcher, "_ensure_installed", side_effect=install
+                    ),
+                    mock.patch.object(
+                        launcher.model_artifacts,
+                        "selection_link",
+                        return_value=launcher.RUNTIME_DIR / "selected",
+                    ),
+                    mock.patch.object(launcher.os, "execve") as execute,
+                ):
+                    launcher.serve(args)
+                environment = execute.call_args.args[2]
+                expected = "1" if packaged else None
+                self.assertEqual(seen, {"installer": expected})
+                self.assertEqual(environment.get("PYTHONNOUSERSITE"), expected)
 
     def test_unsupported_mac_is_refused_before_any_download(self):
         reason = (

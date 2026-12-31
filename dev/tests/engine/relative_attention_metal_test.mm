@@ -339,8 +339,10 @@ ops::RelativeAttentionPlan planOf(const metal::MetalBackend &backend, const Case
   const bool decode = kind == ops::StepKind::Decode;
   const uint32_t lanes = std::max(data.lanes, 2u);
   const ops::AttentionWorkspace sequence = RelativeAttention::sequenceWorkspace(data.layout);
+  // A lane of wide rows holds several parts of a KV head; a forced split count of every part needs their slots.
+  const uint32_t parts = decode ? SPLASH_RELATIVE_ATTENTION_PARTS(step.rows) : 1u;
   const ops::AttentionWorkspace workspace =
-      decode ? RelativeAttention::stepWorkspace(data.layout, splits ? lanes : data.lanes)
+      decode ? RelativeAttention::stepWorkspace(data.layout, splits ? lanes * parts : data.lanes)
              : ops::AttentionWorkspace{sequence.partialsBytes * lanes, sequence.statisticsBytes * lanes};
   return RelativeAttention::plan(sequencesOf(data, step), data.layout, calibration, ops::Int8Activations::On, workspace,
                                  data.variant, kind, splits);
@@ -835,7 +837,7 @@ void checkPlans(const metal::MetalBackend &backend) {
         const ops::RelativeAttentionPlan step = of(lanes, ops::kNever, ops::StepKind::Decode);
         // 16 rows are 48 fused rows, two parts a KV head.
         require(step.pipeline() == "relative_attention_" + name + pairs + "_lanes" + window &&
-                    step.parts(step.sequences()[0]) == (cap > kLaneRows ? 2 : 1) &&
+                    step.parts(step.sequences()[0]) == SPLASH_RELATIVE_ATTENTION_PARTS(cap) &&
                     step.storesApart() == (cap > kLaneRows) && step.dispatches().size() == 1,
                 "a decode step's plan is not its lanes' parts'");
         const auto each = [&](size_t s) {
@@ -857,6 +859,7 @@ void checkPlans(const metal::MetalBackend &backend) {
   };
   rejects([&] { static_cast<void>(plan(prompt, {.windowTokens = 512}, ops::StepKind::Prefill, capacity)); },
           "no relative attention kernel", "a window no layer attends was planned");
+  // 宽预算的家族（SPLASH_TARGET_VERIFY_ROWS=32）一轮能验证两倍于 Qwen 的行，故「超出验证块」按上限取。
   for (const uint32_t cap : {kLaneRows + 1, uint32_t{SPLASH_TARGET_VERIFY_ROWS} + 1})
     rejects(
         [&] {

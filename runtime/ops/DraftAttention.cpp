@@ -260,10 +260,14 @@ void DraftAttention::addAhead(metal::CommandGraph &graph, metal::MetalBuffer ret
       throw std::invalid_argument("draft attention cache length exceeds limit");
     params.position[lane] = starts[lane];
   }
+  // 一个线程组至多 1024 线程（Apple GPU 上限）：64 路 × 32 行 = 2048 线程要分两个组派发，否则建管线时报
+  // threadsPerThreadgroup(2048) 超过 pipeline 能力；内核按 thread_position_in_grid 自行取行，尾组多出的线程早退。
+  constexpr uint32_t kMostThreads = 1024;
+  const uint32_t threads = lanes * kRopeRows > kMostThreads ? kMostThreads : lanes * kRopeRows;
   graph.add("draft_ahead",
             {std::move(retained), std::move(laneRows), std::move(outputTokens), std::move(tokens),
              std::move(positions), std::move(lengths)},
-            params, {1, 1, 1}, {uint64_t{lanes} * kRopeRows, 1, 1});
+            params, {lanes * kRopeRows / threads, 1, 1}, {threads, 1, 1});
 }
 
 void DraftAttention::addContextPrefill(

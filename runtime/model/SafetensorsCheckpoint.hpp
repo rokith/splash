@@ -39,6 +39,8 @@ public:
   // Module names omit the tensor suffix, e.g. ".tq_words".
   [[nodiscard]] const OqhProjection *oqh(std::string_view module) const noexcept;
   [[nodiscard]] std::vector<std::string> names(std::string_view prefix) const;
+  // 返回当前 safetensors 检查点所在目录路径。
+  [[nodiscard]] const std::filesystem::path &directory() const noexcept;
   void checkUnchanged() const;
 private:
   struct Impl;

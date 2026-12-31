@@ -81,6 +81,14 @@ template <class Layout, class Layer> struct QwenTargetWeights final : QwenTarget
 static_assert(ops::mostStorageRows(ExecutionLimits::stepRows(ExecutionLimits::maximumBatchWidth)) <=
                   ExecutionLimits::prefillTokenBudget,
               "a decode step of the most lanes stores no more rows than a prompt chunk");
+// The rows every tensor a decode step's plans store rows in holds, for steps
+// of up to `lanes` lanes: the most any tile stores for a plan of the step's
+// rows (ops::mostStorageRows). A step's plans part the arena's row tensors
+// into kDecodeRows shares, so this is also the target's step storage rows
+// (QwenTargetGeometry::stepStorageRows), which sizes the same tensors.
+[[nodiscard]] constexpr uint32_t decodeStorageRows(uint32_t lanes, uint32_t verifyRows) noexcept {
+  return ops::mostStorageRows(ExecutionLimits::stepRows(lanes, verifyRows));
+}
 
 // A loaded target's dimensions, the layers the draft reads and what its weights add; tiles are the operators' choice.
 struct QwenTargetGeometry final : QwenTargetDimensions {
@@ -103,15 +111,28 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   [[nodiscard]] constexpr uint64_t streamRowBytes() const noexcept {
     return streamWidth() * ops::elementBytes(hyperStreamElement);
   }
-  [[nodiscard]] constexpr uint32_t stepRows() const noexcept { return ExecutionLimits::stepRows(lanes); }
+  // 家族每 lane 的 verify 行数（ModelCapabilities::verifyRows）。
+  uint32_t verifyRows = SPLASH_QWEN_VERIFY_ROWS;
+  // The most rows of its decode steps (ExecutionLimits::stepRows).
+  [[nodiscard]] constexpr uint32_t stepRows() const noexcept { return ExecutionLimits::stepRows(lanes, verifyRows); }
+  // Its decode step tensors' storage rows (decodeStorageRows).
+  [[nodiscard]] constexpr uint32_t storageRows() const noexcept { return decodeStorageRows(lanes, verifyRows); }
   // A tensor of a step's rows holds as many as any of its plans stores.
   [[nodiscard]] constexpr uint32_t stepStorageRows() const noexcept { return ops::mostStorageRows(stepRows()); }
+  // The format of the sparse MoE blocks' routers, which their plans follow (ops::moeRouterFormat).
   uint32_t moeRouterFormat = ops::QuantizedSegment::kFloat32;
   uint32_t moeInt8Routes = 0;
   bool moeCodedIntermediate = false;
   // Whether the experts decode by grid lookups.
   bool moeGridLookupExperts = false;
   bool moeTrellisExperts = false;
+  // Whether the blocks' experts take the int8 prefill passes: their routing
+  // and formats (ops::moeInt8Experts), and resident (RuntimeGeometry::from).
+  bool moeInt8Experts = false;
+  // 标识常驻 MoE 的 INT8 预填充通道是否支持 64 行融合宽瓦片（ops::moeInt8WideTile）。
+  bool moeInt8WideTile = false;
+  // 是否启用跨预填充块合并 MoE（仅 DeepSeek-V4.1 常驻专家模式开启，将 4×2048 行合并为单次 8192 行 MoE 派发）。
+  bool groupedMoePrefill = false;
   // Whether a LoRA adapter updates the shared expert, which then runs as a dense FFN beside the MoE passes.
   bool sharedExpertLora = false;
   // What splitting the head's planes adds to its image, which the plan of the files does not count.
@@ -122,9 +143,13 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
     shape.codedIntermediate = moeCodedIntermediate;
     shape.gridLookupExperts = moeGridLookupExperts;
     shape.trellisExperts = moeTrellisExperts;
+    shape.int8Experts = moeInt8Experts;
+    shape.int8WideTile = moeInt8WideTile;
     return shape;
   }
-  // Ascending target layer ids.
+  // The target layer ids whose rows the DFlash2 draft reads, ascending; of
+  // DeepSeek-V4.1, the layers at whose input DSpark reads the mean of the
+  // streams.
   std::array<uint32_t, ExecutionLimits::maximumDraftTargetLayers> captureLayerValues{};
   uint32_t captureLayerCount = 0;
   kv::Layout kvLayout{};
@@ -134,8 +159,20 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   std::vector<ops::ProjectionShape> prefillProjections;
   std::vector<ops::ProjectionShape> decodeProjections;
   std::vector<ops::ProjectionShape> gateUpProjections;
+  // The scratch of a draft that keeps its own, DSpark's
+  // (DSparkDraft::scratchBytes), where its files planned it before it loads
+  // (plannedTargetGeometry); zero otherwise.
+  uint64_t draftScratchBytes = 0;
 
   void include(const ops::Projection &projection) { decodeProjections.push_back(projection.shape()); }
+  // 功能：在 finish() 之后补充注册仅在解码期派发的附加投影（如 DSpark 专用量化 lm_head），并保持有序去重。
+  // 参数：projection 待加入解码投影列表的投影算子。
+  // 返回值：无。
+  void includeDecode(const ops::Projection &projection) {
+    decodeProjections.push_back(projection.shape());
+    std::sort(decodeProjections.begin(), decodeProjections.end());
+    decodeProjections.erase(std::unique(decodeProjections.begin(), decodeProjections.end()), decodeProjections.end());
+  }
   void finish(std::span<const ops::BlockMoeWeights *const> moeBlocks, const ops::Projection &logits);
 
   // The window served with the RoPE scaling, which everything sized by the context follows.
@@ -164,8 +201,16 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   [[nodiscard]] bool pairsExperts(const ops::ExecutionPlans &operators) const noexcept {
     return residualStreams && operators.calibration().matmulLanes == ops::MatmulLanes::Quads;
   }
-  // The mixers of a target of several streams write to a branch in its own scratch instead.
+  // Whether a layer's mixer adds its output to the layer's input rows, which
+  // its FFN then adds to; the mixers of a target whose residual is
+  // hyper-connected streams write their output to a branch of the target's
+  // own scratch instead (qwenTargetScratchBytes).
   [[nodiscard]] constexpr bool mixersAddToHidden() const noexcept { return !hyperConnections && !residualStreams; }
+  // Whether the attention layers run the runtime's paged attention
+  // (ops::PagedAttention) on its arenas' attention tensors; DeepSeek-V4.1's
+  // latent attention runs on its target's own scratch instead, and the
+  // arenas hold none of them.
+  [[nodiscard]] constexpr bool pagedAttention() const noexcept { return !deepseek.present(); }
   [[nodiscard]] constexpr ops::GdnShape gdnShape() const noexcept {
     return {gdnKeyHeads, gdnValueHeads, gdnHeadDimension,
             convolutionDimension, packedGdnWidth, gdnSigmoidGate};
@@ -177,6 +222,16 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   }
   // Assumes a layout that was checked when the target loaded. A target without recurrent layers has no shape of one; a
   // MoE target with leading dense layers needs gate and up projections too.
+  // The layout itself was checked by requireQwenLayout when the target
+  // loaded (DeepSeek-V4.1's by requireDeepSeek41Layout, whose pages hold its
+  // KV sources' compressed groups and its cells its windows alone). The draft
+  // reads 1 to ExecutionLimits::maximumDraftTargetLayers of its layers,
+  // ascending, or its head's rows past them where it reads layer inputs
+  // (draftReadableLayers), and a model without a draft none. A target without
+  // GDN layers has no GDN shape.
+  // The projection lists hold every projection the weights dispatch, which
+  // each have sizes; a target with dense FFNs, a MoE target's leading layers
+  // too, holds their gate and up projections.
   [[nodiscard]] bool valid() const noexcept {
     const auto sized = [](const std::vector<ops::ProjectionShape> &shapes) {
       return !shapes.empty() && std::all_of(shapes.begin(), shapes.end(), [](const auto &shape) {
@@ -184,12 +239,17 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
       });
     };
     const auto captured = [&] {
-      if (!captureLayerCount || captureLayerCount > ExecutionLimits::maximumDraftTargetLayers) return false;
+      if (!captureLayerCount) return true;
+      if (captureLayerCount > ExecutionLimits::maximumDraftTargetLayers) return false;
       const auto ids = captureLayers();
       return std::ranges::adjacent_find(ids, std::ranges::greater_equal{}) == ids.end() &&
              ids.back() < draftReadableLayers() && (draftReads != DraftReads::NextMix || hyperConnected());
     };
     const bool dense = intermediateSize && sized(gateUpProjections);
+    if (deepseek.present())
+      return captured() && !stateLayout.layers && kvLayout.attentionLayers == deepseekKvSources() &&
+             kvLayout.kvHeads == 1 && kvLayout.headDimension == attentionHeadDimension && sized(prefillProjections) &&
+             sized(decodeProjections) && moeBlockShape().valid();
     return captured() && stateLayout.layers + kvLayout.attentionLayers == layers &&
            (!stateLayout.layers || (deltaProduct.heads ? deltaProduct.valid() : gdnShape().valid())) &&
            kvLayout.kvHeads == attentionKvHeads &&
@@ -248,7 +308,9 @@ struct QwenTargetPrefillSequence final {
   std::span<const QwenTargetStateCapture> stateCaptures;
   // Every GDN layer's codes of a state cached at the rows' end; empty without one.
   std::span<const metal::MetalBuffer> endCodes;
-  // The auxiliary state before and after the sequence's rows.
+  // 标记本分块末尾是否触发前缀缓存状态捕获（供 DeepSeek-V4.1 CED 保留完整解码层窗口环）。
+  bool hasEndStateCapture = false;
+  // The target's auxiliary state before and after the sequence's rows.
   metal::MetalBuffer auxiliaryIn;
   metal::MetalBuffer auxiliaryOut;
   std::span<const QwenTargetImageRows> imageRows;
@@ -770,10 +832,17 @@ template <class Layout>
   return {};
 }
 // Overloaded by a family with an attention operator of its own.
+// The attention workspace a target of its layout's steps take: a prompt
+// chunk's sequence's (StepKind::Prefill) or a decode lane's (StepKind::Decode)
+// partials and statistics, those of the shared attention
+// (ops::PagedAttention), which a family whose attention is its own sizes by
+// its own operator instead (and none where the target's attention runs on its
+// own scratch, QwenTargetGeometry::pagedAttention).
 template <class Layout>
 [[nodiscard]] ops::AttentionWorkspace qwenTargetAttentionWorkspace(const Layout &, const ops::ExecutionPlans &operators,
                                                                    const QwenTargetGeometry &geometry,
                                                                    ops::StepKind step) {
+  if (!geometry.pagedAttention()) return {};
   return step == ops::StepKind::Decode
              ? operators.stepAttentionWorkspace(geometry.attentionQueryHeads, geometry.kvLayout, geometry.lanes)
              : operators.sequenceAttentionWorkspace(geometry.attentionQueryHeads, geometry.kvLayout);

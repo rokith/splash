@@ -141,7 +141,7 @@ StepRows layOut(const SamplingBuffers &buffers, std::span<const LaneRows> rows) 
     most = std::max(most, rows[lane].rows);
   }
   const auto lanes = static_cast<uint32_t>(rows.size()), end = static_cast<uint32_t>(rowsEnd(rows));
-  return {lanes, end, most > kNarrowLaneRows ? SPLASH_TARGET_VERIFY_ROWS : verifyLaneCap(end, lanes)};
+  return {lanes, end, most > kNarrowLaneRows ? kRows : verifyLaneCap(end, lanes)};
 }
 
 // Row `offset` of each lane's block of `stride`.

@@ -74,7 +74,9 @@ class TagMarker:
         """What the next piece lets out, marked. `tag`: `text` is that of a tag's own token."""
         held, self.held = self.held, ""
         if tag or not self.tags:
-            return (held and _marked(held)) + text
+            # A tag's own token settles the held end: the held characters begin that
+            # tag, as a chat format's tag split over a text piece and a token does.
+            return held + text
         text, self.held = hold_partial(
             _spelling(self.tags).sub(lambda match: _marked(match[0]), held + text),
             *self.tags,
@@ -181,6 +183,11 @@ def _arguments_object(text):
     return isinstance(_json_value(text, depth=1), dict)
 
 
+# The types a value its template marks as JSON (DSML's string="false") reads by
+# where its schema gives it none: the JSON it spells, whatever its kind.
+_MARKED_JSON = frozenset(JSON_TYPES.values()) - {"string"}
+
+
 def convert_value(text, types):
     """A parameter's text as the JSON it spells, if that is of a declared type or no
     declared type is a string; otherwise the text. A whole number has no fraction, unless
@@ -260,7 +267,10 @@ class OutputReader:
         self.reasoning_tags = close + (
             call_open if chat_format.calls_in_reasoning else ()
         )
-        self.answer_tags = close + call_open
+        # The tags around a block of calls (DSML's) frame the calls as text does, and are
+        # dropped where tools are offered; without them the block is text.
+        self.block_tags = syntax.block_tags if offers else ()
+        self.answer_tags = close + call_open + self.block_tags
         self.message_tags = ()
         if chat_format.text_frames:
             self.message_tags = (
@@ -463,13 +473,15 @@ class OutputReader:
         self.parameter_count += 1
         return f"{separator}{json_codec.dumps(name)}:"
 
-    def _begin_parameter(self, name, events):
+    def _begin_parameter(self, name, events, marked_json=False):
         name = self.syntax.read_name(name.strip(NAME_SPACE))
         # A repeated parameter keeps its first value; one without a name keeps none.
         kept = name and name not in self.parameter_names
         self.parameter_names.add(name)
         self.parameter_name = name if kept else None
         self.value_types = self.parameter_types.get(name, self.other_types)
+        if marked_json and not self.value_types:
+            self.value_types = _MARKED_JSON
         # An untyped value or a string streams as its text; any other converts at its end.
         self.value_streams = not self.value_types or self.value_types == {"string"}
         self.value_started = False
@@ -628,6 +640,12 @@ class OutputReader:
         if tag is None:
             return False
         self.separator = False
+        if tag in self.block_tags:
+            # A block of calls frames them: its opening and close are dropped, and text
+            # after it that is only whitespace goes on framing the calls.
+            self.text_visible = False
+            self.pending = rest[len(tag) :]
+            return True
         if self._reads_messages:
             return self._read_message_tag(tag)
         if tag == self.syntax.call_open:
@@ -843,19 +861,20 @@ class OutputReader:
     def _read_parameter(self, events):
         # A name that meets another tag of the call before its close is dropped.
         syntax = self.syntax
+        closes = syntax.key_closes
         end, tag = self._next_tag(
-            syntax.key_close, syntax.value_close.strip(), *syntax.argument_tags
+            *closes, syntax.value_close.strip(), *syntax.argument_tags
         )
         if tag is None:
             # The end of a name too long is enough to drop it.
             self.pending = self.pending[-MAX_NAME_LENGTH - len(syntax.key_close) :]
             return False
-        if tag != syntax.key_close:
+        if tag not in closes:
             self.state = "arguments"
             return True
         name = self.pending[:end] if end <= MAX_NAME_LENGTH else ""
         self.pending = self.pending[end + len(tag) :]
-        self._begin_parameter(name, events)
+        self._begin_parameter(name, events, tag == syntax.json_key_close)
         return True
 
     def _read_value(self, events):

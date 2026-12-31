@@ -85,9 +85,19 @@ class Conversation:
         """The model says `message`, which the client sends back with its `changes`."""
         tokens = self.generated(message)
         self.runtime.plans.append(Plan([tokens]))
+        request = self.request | {"messages": self.messages}
         status, _, body = self.harness.request(
-            "POST", "/v1/chat/completions", self.request | {"messages": self.messages}
+            "POST", "/v1/chat/completions", request
         )
+        if status == 400 and b"generation prefix" in body:
+            # DeepSeek's template merges a tool result into the assistant turn
+            # it answers, so the rendered conversation ends with the call and
+            # appends no generation prefix of its own; ask for none.
+            status, _, body = self.harness.request(
+                "POST",
+                "/v1/chat/completions",
+                request | {"add_generation_prompt": False},
+            )
         assert status == 200, body
         self.messages.append(json.loads(body)["choices"][0]["message"] | changes)
         follows = {"role": "user", "content": "Read it at once."}
@@ -149,7 +159,11 @@ class GeneratedTurnsTests(HarnessTestCase):
     def test_a_changed_call_keeps_the_tokens_before_it(self):
         for self.family in served():
             chat_format = self.family.chat_format
-            opens = self.family.added[chat_format.call_syntax.call_tag]
+            # A syntax that marks a call without a tag of its own (DeepSeek's
+            # DSML) opens with its marker token instead.
+            opens = self.family.added[
+                chat_format.call_syntax.call_tag or chat_format.call_syntax.marker
+            ]
             allowed = chat_format.calls_in_reasoning
             for message in [CALL_IN_REASONING] * allowed + [CALL]:
                 with self.subTest(self.family.name, content=message["content"]):
@@ -158,13 +172,20 @@ class GeneratedTurnsTests(HarnessTestCase):
                     [call] = conversation.messages[-2]["tool_calls"]
                     call["function"]["arguments"] = '{"path": "a changed name"}'
                     text = self.family.decode(conversation.text_tokens())
-                    before = held[: len(held) - held[::-1].index(opens)]
+                    # A tag of its own marks the call once; DSML's marker is a
+                    # token of the call too, so the first one opens it.
+                    at = held.index(opens) if not chat_format.call_syntax.call_tag else len(held) - held[::-1].index(opens)
+                    before = held[:at]
                     sent = conversation.runtime.requests[-1].frame
                     self.assertGreater(sent.head_tokens, 0)
                     tag, *mark = sent.call_opening
                     mark = self.family.decode([at for at in mark if at < 1 << 31])
                     said, called = before[len(asked) : -1], held[len(before) - 1 :]
-                    self.assertEqual(tag, opens)
+                    if chat_format.call_syntax.call_tag:
+                        self.assertEqual(tag, opens)
+                    else:
+                        # A tag-less syntax opens no call with a tag token.
+                        self.assertEqual(tag, 0xFFFFFFFF)
                     self.assertNotIn(mark, self.family.decode(said))
                     self.assertIn(mark, self.family.decode(called))
                     prompt, _ = conversation.turn()
@@ -295,10 +316,18 @@ class GeneratedTurnsTests(HarnessTestCase):
             with self.subTest(self.family.name):
                 conversation = Conversation(self, self.family, messages=LONG)
                 _, held = conversation.turn(CALL)
-                conversation.harness.post(
-                    "/v1/chat/completions/count_tokens",
-                    conversation.request | {"messages": conversation.messages[:-1]},
+                body = conversation.request | {"messages": conversation.messages[:-1]}
+                status, _, answer = conversation.harness.request(
+                    "POST", "/v1/chat/completions/count_tokens", body
                 )
+                if status == 400:
+                    # DeepSeek's own template opens no message after a reply it
+                    # ends, so a prompt ending there has no generation prefix;
+                    # the count route always asks for one, and its body cannot
+                    # turn that off, so count the next prompt instead.
+                    self.assertIn(b"generation prefix", answer)
+                else:
+                    self.assertEqual(status, 200, answer)
                 self.assert_extends(conversation, held)
 
     def test_a_file_a_power_cut_or_another_version_left_starts_again(self):

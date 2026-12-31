@@ -417,9 +417,10 @@ void checkGrouping(uint32_t queryHeads, kv::Layout layout) {
               "a decode lane's splits exceed a lane's workspace: " + std::to_string(rows) + " rows after " +
                   std::to_string(history));
     }
+  // A 16-row lane keeps two tiles of the dispatch's slots, which 64 lanes hold; a 32-row one keeps four.
   for (uint32_t lane = 0; lane < lanes.size(); ++lane)
-    lanes[lane] = sequenceOf(SPLASH_MAXIMUM_CONTEXT_TOKENS - SPLASH_TARGET_VERIFY_ROWS - lane,
-                             SPLASH_TARGET_VERIFY_ROWS);
+    lanes[lane] = sequenceOf(SPLASH_MAXIMUM_CONTEXT_TOKENS - SPLASH_TARGET_VERIFY_ROWS / 2 - lane,
+                             SPLASH_TARGET_VERIFY_ROWS / 2);
   require(planOf(lanes, kDecode, queryHeads, layout, kBf16, stepSlots, row).dispatches().size() == 1,
           "a decode step's 16-row lanes at the longest context do not attend in one dispatch");
   for (const size_t count : {size_t{0}, size_t{SPLASH_MAXIMUM_BATCH_WIDTH + 1}}) {
@@ -458,7 +459,9 @@ void checkStepSplits(uint32_t queryHeads, kv::Layout layout) {
       const uint32_t tiles = kv::attentionTiles(rows), pages = (history + rows + 31) / 32;
       const uint32_t splits = sparse ? plan(one, ops::StepKind::Prefill).sequences()[0].splits
                                      : std::min(pages, kv::kAttentionMaximumSplits);
-      for (const uint32_t lanes : test::checkedLanes(SPLASH_MAXIMUM_BATCH_WIDTH))
+      for (const uint32_t lanes : test::checkedLanes(SPLASH_MAXIMUM_BATCH_WIDTH)) {
+        // A step holds at most SPLASH_MAXIMUM_STEP_ROWS rows (LaneRows.hpp), so no step pairs 64 lanes with 32 rows.
+        if (uint64_t{lanes} * rows > SPLASH_MAXIMUM_STEP_ROWS) break;
         for (const uint32_t cores : {10U, kCores, 60U, 64U, 80U}) {
           const std::vector<kv::ChunkedPrefillParams> equal(lanes, one[0]);
           const auto step = plan(equal, ops::StepKind::Decode, cores);
@@ -488,6 +491,7 @@ void checkStepSplits(uint32_t queryHeads, kv::Layout layout) {
           for (uint32_t lane = 0; lane < lanes; ++lane)
             require(listed.pages[lane] == pages, "the device picks a step's splits for other pages");
         }
+      }
     }
   for (const uint32_t lanes : {0U, SPLASH_MAXIMUM_BATCH_WIDTH + 1})
     rejects([&] { (void)ops::PagedAttention::stepSlots(queryHeads, layout, lanes, kApple10On32Cores); },
@@ -500,9 +504,11 @@ void checkStepSplits(uint32_t queryHeads, kv::Layout layout) {
     const auto on = [&](uint32_t lanes, uint32_t cores) {
       return ops::PagedAttention::stepSlots(queryHeads, layout, lanes, test::onCores(kTileRow, cores));
     };
-    require(layout.kvHeads == 2 && on(1, 1) == 2 && on(1, 10) == 10 && on(5, 10) == 10 && on(6, 10) == 12 &&
-                on(64, 10) == 128 && on(4, kCores) == 32 && on(16, kCores) == 32 && on(17, kCores) == 34 &&
-                on(64, kCores) == 128 && on(4, 40) == 40 && on(1, 80) == 80 && on(64, 80) == 128 &&
+    // A 32-row lane is four sparse tiles (SPLASH_TARGET_VERIFY_ROWS / TILE_ROWS), so a step's most splits are twice
+    // those of 16-row lanes: four for a lane of its own, four a lane at 64 lanes.
+    require(layout.kvHeads == 2 && on(1, 1) == 4 && on(1, 10) == 10 && on(5, 10) == 20 && on(6, 10) == 24 &&
+                on(64, 10) == 256 && on(4, kCores) == 32 && on(16, kCores) == 64 && on(17, kCores) == 68 &&
+                on(64, kCores) == 256 && on(4, 40) == 40 && on(1, 80) == 80 && on(64, 80) == 256 &&
                 on(1, 256) == 128 && on(2, 256) == 256,
             "a sparse decode step's most splits are another count");
     return;
@@ -512,10 +518,11 @@ void checkStepSplits(uint32_t queryHeads, kv::Layout layout) {
               most(64, kCores) == 191 && most(4, 40) == (groups == 2 ? 163 : 131) &&
               most(64, 80) == (groups == 2 ? 256 : 223) && most(2, 80) == (groups == 2 ? 256 : 161),
           "a decode step's most splits are another count");
+  // 32-row lanes are four tiles each; eight of them take 32 slots, one fewer than their tiles.
   const std::vector<kv::ChunkedPrefillParams> lanes(8, sequenceOf(2048, SPLASH_TARGET_VERIFY_ROWS));
-  require(plan(lanes, ops::StepKind::Decode, kCores, 16).dispatches()[0].slots == 16,
+  require(plan(lanes, ops::StepKind::Decode, kCores, 32).dispatches()[0].slots == 32,
           "a decode step's splits pass its workspace");
-  rejects([&] { (void)plan(lanes, ops::StepKind::Decode, kCores, 15); }, "no split of every lane's tiles",
+  rejects([&] { (void)plan(lanes, ops::StepKind::Decode, kCores, 31); }, "no split of every lane's tiles",
           "a workspace of fewer slots than a step's tiles was accepted");
   rejects([&] { (void)ops::PagedAttention::lastTiles(plan(lanes, ops::StepKind::Decode)); },
           "a decode step reads every row", "a decode step's last tiles were planned");
@@ -650,6 +657,7 @@ struct Case final {
       return pool.slab<int8_t>(kLayer, tensor, id)[index] *
              pool.slab<float>(kLayer, tensor + 1, id)[splash_kv_scale_element(head, place)];
     case kv::Format::Q4: break;  // 128-wide heads only (attention_variants_metal_test).
+    case kv::Format::Fp4Packed: break;  // two e2m1 values a byte, token-major (DeepSeek-V4.1 layouts).
     case kv::Format::Nvfp4:
       return float(test::nvfp4::loadValue(pool.row<uint8_t>(kLayer, tensor, id, head, place),
                                           pool.row<uint8_t>(kLayer, tensor + 1, id, head, place), dimension));
@@ -2769,7 +2777,10 @@ void checkListedSplits(metal::MetalBackend &backend) {
           test::onCores(ops::kApple9Attention, 60), test::onCores(ops::kApple9Attention, 80),
           test::onCores(kApple10Row, 64), test::onCores(kApple10Row, 80)})
       for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes)
-        for (const uint32_t cap : {3U, kLaneRows, uint32_t{SPLASH_TARGET_VERIFY_ROWS}})
+        // A step holds at most SPLASH_MAXIMUM_STEP_ROWS rows (LaneRows.hpp), so 64 lanes reach 8 rows and only 16
+        // lanes reach the ABI's SPLASH_TARGET_VERIFY_ROWS. Wider lanes than a step can carry are no plan's input.
+        for (const uint32_t cap : {3U, kLaneRows,
+                                   std::min<uint32_t>(SPLASH_TARGET_VERIFY_ROWS, SPLASH_MAXIMUM_STEP_ROWS / lanes)})
           for (const uint32_t history : {0U, 2048U, 200'000U}) {
             std::vector<uint32_t> same(lanes, history), own(lanes), full(lanes, cap), few(lanes, 1U), some(lanes);
             few[0] = cap;

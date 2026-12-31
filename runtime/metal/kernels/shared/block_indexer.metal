@@ -652,11 +652,13 @@ static_assert(SPLASH_TARGET_VERIFY_ROWS <= kScoreBlocks, "the last tile holds a 
                                       tid, tile);                                                                \
   }
 INDEXER_SCORE_TREE_KERNEL(block_indexer_score_tree, kScoreRows)
-INDEXER_SCORE_TREE_KERNEL(block_indexer_score_tree16, SPLASH_TARGET_VERIFY_ROWS)
+// 16 行一瓦片（Qwen4 家族的验证块）：32 行的查询暂存要 48 KB 线程组内存，超过 32 KB 上限。
+INDEXER_SCORE_TREE_KERNEL(block_indexer_score_tree16, SPLASH_QWEN_VERIFY_ROWS)
 #undef INDEXER_SCORE_TREE_KERNEL
 
 constant constexpr uint kSelectThreads = BLOCK_INDEXER_SELECT_THREADS;
-
+// A threadgroup per row of a prompt sequence's batch.
+[[max_total_threads_per_threadgroup(BLOCK_INDEXER_SELECT_THREADS)]]
 kernel void block_indexer_select(device const float *scores [[buffer(0)]],
                                  device uint *mask [[buffer(1)]],
                                  constant BlockIndexerSequenceParams &p [[buffer(2)]],
@@ -972,6 +974,7 @@ kernel void block_indexer_select_gather_tree(device const float *scores [[buffer
 
 // From the anchor's block on, a verify row's bitmap names the blocks of K/V slots that hold its path's attended rows,
 // which it also writes as its row mask.
+[[max_total_threads_per_threadgroup(BLOCK_INDEXER_SELECT_THREADS)]]
 kernel void block_indexer_select_tree(device const float *scores [[buffer(0)]],
                                       device const SplashTreeRow *tree [[buffer(1)]],
                                       device const SplashLaneRows *lane_rows [[buffer(2)]],

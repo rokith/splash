@@ -15,7 +15,13 @@ namespace splash::ops {
 
 inline constexpr uint64_t kBf16Bytes = 2, kFloatBytes = 4;
 
-enum class VisionTower : uint8_t { Qwen, Inkling, MuseGlimmer, Pixtral };
+// The vision towers whose kernels Splash holds, each behind its encoder (ImageEncoder): Qwen3.5's (ops::Vision), a ViT
+// over 16-pixel patches of two frames whose merger has a LayerNorm of its own; Inkling 2's (ops::InklingVision), a ViT
+// with a class token and LayerScale over 20-pixel patches of one frame, merged into a projector without biases; Muse
+// Glimmer's (ops::MuseGlimmerVision) and Pixtral's (ops::PixtralVision); and DeepSeek-V4.1's
+// (ops::DeepSeek41Vision), a 32-layer RMSNorm+SwiGLU ViT over 14-pixel patches with 2D RoPE, 3x3 aligner and image
+// boundary tokens.
+enum class VisionTower : uint8_t { Qwen, Inkling, MuseGlimmer, Pixtral, DeepSeek41 };
 
 // A vision tower's geometry; the defaults are Qwen3.5's.
 struct VisionLayout final {
@@ -100,11 +106,35 @@ inline constexpr VisionLayout kPixtralVisionLayout{.tower = VisionTower::Pixtral
   return (block + 1) % 4 == 0 || block == depth - 1;
 }
 
+// DeepSeek-V4.1 视觉编码器布局（deepseek_v41_vision）：32 层 ViT（1024 维、16 头×64、SwiGLU 2816），
+// 14x14 单帧 RGB 补丁（588 维，零填充至 640 维对齐 128 列瓦片），2D RoPE，3x3 空间展开（9216 维）与 2 层 Aligner。
+inline constexpr VisionLayout kDeepSeek41VisionLayout{.tower = VisionTower::DeepSeek41,
+                                                      .depth = 32,
+                                                      .hiddenSize = 1024,
+                                                      .patchDimension = 588,
+                                                      .paddedPatchDimension = 640,
+                                                      .intermediateSize = 2816,
+                                                      .paddedIntermediateSize = 2816,
+                                                      .mergedHiddenSize = 9216,
+                                                      .heads = 16,
+                                                      .headDimension = 64,
+                                                      .positionGridSide = 0,
+                                                      .patchSize = 14,
+                                                      .spatialMerge = 3};
+
+// DeepSeek-V4.1 视觉补丁边长与单图语言模型 token 上限。
+inline constexpr uint32_t kDeepSeek41ImagePatchPixels = 14;
+inline constexpr uint32_t kDeepSeek41VisionDownsample = 3;
+inline constexpr uint32_t kDeepSeek41MaxImageTokens = 1024;
+
+// The layout of `tower` whose merger projects into a text model of
+// `outputHiddenSize`.
 [[nodiscard]] constexpr VisionLayout visionLayout(VisionTower tower, uint32_t outputHiddenSize) noexcept {
   VisionLayout layout = tower == VisionTower::Inkling       ? kInklingVisionLayout
+                        : tower == VisionTower::DeepSeek41  ? kDeepSeek41VisionLayout
                         : tower == VisionTower::MuseGlimmer ? kMuseGlimmerVisionLayout
                         : tower == VisionTower::Pixtral     ? kPixtralVisionLayout
-                                                            : VisionLayout{};
+                                                             : VisionLayout{};
   layout.outputHiddenSize = outputHiddenSize;
   return layout;
 }
@@ -147,6 +177,8 @@ struct VisionWeights final {
   // Norms the embeddings before the blocks.
   LayerNormWeights inputNorm{};
   DenseWeights mergerHiddenProjection{};
+  // DeepSeek-V4.1 视觉边界特殊嵌入（BF16 [3][outputHiddenSize]：依次为 image_start、image_newline、image_end）。
+  metal::MetalBuffer imageDelimiters{};
 };
 
 // The protocol's defaults for RGB pixels in square patches, and the most patches of an image.
@@ -182,7 +214,18 @@ struct ImageGrid final {
     const uint32_t unit = 2 * pool;
     return height >= unit && width >= unit && height % unit == 0 && width % unit == 0;
   }
-  // 64 bits, so that a grid past a patch limit cannot wrap under it.
+  // 功能：校验图像补丁网格是否合法。wholeGrid 为真时按 DeepSeek-V4.1 的整网格塔（任意正整数网格、合并后 token 不超上限），
+  //       否则按整块合并 token 的塔。
+  // 参数：wholeGrid 视觉塔是否把网格整体合并（DeepSeek-V4.1 为真）。
+  // 返回值：合法返回 true，否则返回 false。
+  [[nodiscard]] bool validFor(bool wholeGrid = false) const noexcept {
+    if (wholeGrid) {
+      return height >= 1 && width >= 1 && patches() <= kMaximumImagePatches &&
+             tokensFor(true) <= kDeepSeek41MaxImageTokens;
+    }
+    return valid() && patches() <= kMaximumImagePatches;
+  }
+  // Exact for any sides, so a grid past a patch limit cannot wrap under it.
   [[nodiscard]] uint64_t patches() const noexcept {
     return uint64_t{height} * width;
   }
@@ -193,6 +236,18 @@ struct ImageGrid final {
   // The tokens of the prompt it fills: with `rowBreaks` one more stands between two rows of merged tokens.
   [[nodiscard]] uint32_t promptTokens(bool rowBreaks) const noexcept {
     return mergedTokens() + (rowBreaks ? height / (2 * pool) - 1 : 0);
+  }
+  // 功能：计算该图像网格在语言模型中占用的总 token 数。wholeGrid 为真时按 DeepSeek-V4.1 的首尾及行尾边界符，
+  //       否则按整块合并后的 token 数。
+  // 参数：wholeGrid 视觉塔是否把网格整体合并（DeepSeek-V4.1 为真）。
+  // 返回值：语言模型占位 token 总数。
+  [[nodiscard]] uint32_t tokensFor(bool wholeGrid = false) const noexcept {
+    if (wholeGrid) {
+      const uint32_t llmH = (height + kDeepSeek41VisionDownsample - 1u) / kDeepSeek41VisionDownsample;
+      const uint32_t llmW = (width + kDeepSeek41VisionDownsample - 1u) / kDeepSeek41VisionDownsample;
+      return llmH * (llmW + 1u) + 2u;
+    }
+    return mergedTokens();
   }
   // Over all frames, in patches of `patchPixels` a side.
   [[nodiscard]] uint64_t pixelBytes(uint32_t patchPixels) const noexcept {

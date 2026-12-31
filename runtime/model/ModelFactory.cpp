@@ -1,4 +1,6 @@
 #include "ModelFactory.hpp"
+#include "model/DSparkDraft.hpp"
+#include "model/DeepSeek41.hpp"
 #include "model/DraftCheckpoint.hpp"
 #include "model/ExpertStore.hpp"
 #include "model/GgufTarget.hpp"
@@ -14,12 +16,29 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <functional>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
 
 namespace splash::model {
+
+void requireCompatibleModel(const LoadedModel &model) {
+  if (!model.descriptor.valid() ||
+      model.descriptor.draft != model.draft.layout || model.descriptor.draft.dspark() != model.dspark.has_value() ||
+      !std::visit(
+          [&](const auto &target) {
+            return model.descriptor.target == TargetLayout{target.layout} &&
+                   (!model.draft.layout.present() ||
+                    target.layout.vocabularySize == model.draft.layout.vocabularySize);
+          },
+          model.target)) {
+    throw std::invalid_argument(
+        "target and draft model interfaces are incompatible");
+  }
+}
 
 std::unique_ptr<VisionLoader> planVisionLoader(const std::filesystem::path &root, const ModelDescriptor &descriptor) {
   if (!descriptor.hasVision()) return nullptr;
@@ -33,6 +52,7 @@ VisionTowerWeights loadVisionWeights(metal::MetalBackend &backend, WeightImages 
 
 namespace {
 
+// A family's target, and a looped Qwen4's with its adapter.
 template <class Layout>
 TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &, const ModelDescriptor &, const Layout &layout,
                          const QwenTargetFiles &files) {
@@ -112,6 +132,40 @@ LoadedModel plannedTarget(metal::MetalBackend &backend, const std::filesystem::p
   return result;
 }
 
+QwenTargetGeometry plannedTargetGeometry(metal::MetalBackend &backend, const std::filesystem::path &root,
+                                         const ModelDescriptor &descriptor, uint64_t streamedTableBytes,
+                                         std::shared_ptr<SsdReaders> readers, gguf::Float16Weights weights,
+                                         const ops::ExecutionPlans *operators) {
+  if (!descriptor.valid()) throw std::invalid_argument("model descriptor is invalid");
+  // Released before the first image, the images load reserved.
+  WeightImages images(backend, descriptor.sourceIdentity);
+  images.release();
+  const TargetWeights target =
+      loadTarget(backend, images, root, descriptor,
+                 {.streamedTableBytes = streamedTableBytes, .readers = std::move(readers), .weights = weights});
+  QwenTargetGeometry geometry = std::visit(
+      [&](const auto &targetWeights) { return qwenTargetGeometry(targetWeights, descriptor.draft.targetLayerIds()); },
+      target);
+  const auto *deepseek = std::get_if<DeepSeek41Weights>(&target);
+  if (operators && deepseek && descriptor.draft.dspark()) {
+    const std::optional<std::filesystem::path> path = findDSparkGguf(root / "draft");
+    const auto *layout = std::get_if<DeepSeek41Layout>(&descriptor.target);
+    if (!path || !layout) throw std::invalid_argument("a DSpark draft serves DeepSeek-V4.1 from its GGUF in draft/");
+    DSparkLayout dspark;
+    {
+      const OpenGguf file(std::vector<std::filesystem::path>{*path});
+      dspark = readDSparkLayout(file.file(), *layout);
+    }
+    const std::filesystem::path targetDir = root / "target";
+    const DSparkWeights dsparkWeights = loadDSparkWeights(
+        backend, images, *path, dspark, &targetDir, descriptor.targetSource == TargetSource::Gguf);
+    const ops::Projection &draftHead = dsparkWeights.lmHead ? *dsparkWeights.lmHead : deepseek->logitsProjection;
+    if (dsparkWeights.lmHead) geometry.includeDecode(*dsparkWeights.lmHead);
+    geometry.draftScratchBytes = DSparkDraft::scratchBytes(dsparkWeights, draftHead, *operators);
+  }
+  return geometry;
+}
+
 QwenTargetGeometry targetGeometry(const LoadedModel &model) {
   return std::visit(
       [&](const auto &weights) { return qwenTargetGeometry(weights, model.descriptor.draft.targetLayerIds()); },
@@ -131,13 +185,37 @@ static LoadedModel loadPlannedModel(metal::MetalBackend &backend,
   // Every source's metadata is checked before the first image is written: the target's by its loader, a LoRA
   // adapter's by the sizing before the load (streamableWeights).
   const auto vision = planVisionLoader(root, result.descriptor);
-  DraftCheckpointLoader draft(backend, images, root / "draft", result.descriptor.draft);
+  std::optional<DraftCheckpointLoader> draft;
+  if (result.descriptor.draft.dflash())
+    draft.emplace(backend, images, root / "draft", result.descriptor.draft);
   result.target =
       loadTarget(backend, images, root, result.descriptor, options, vision ? vision->imagePlan().bytes : 0);
   const ExpertStore *experts = result.expertStore();
   if (experts)
     std::visit([&](auto &weights) { weights.actualAllocatedBytes -= experts->stats().loanBytes; }, result.target);
-  result.draft = loadDFlashDraftWeights(backend, draft, result.descriptor.draft);
+  if (draft)
+    result.draft = loadDFlashDraftWeights(backend, *draft, result.descriptor.draft);
+  if (result.descriptor.draft.dspark()) {
+    // DSpark, every expert loading with its layer, its images the model's
+    // draft/ components.
+    const auto *target = std::get_if<DeepSeek41Layout>(&result.descriptor.target);
+    const std::optional<std::filesystem::path> path = findDSparkGguf(root / "draft");
+    if (!target || !path) throw std::invalid_argument("a DSpark draft serves DeepSeek-V4.1 from its GGUF in draft/");
+    DSparkLayout layout;
+    {
+      const OpenGguf file(std::vector<std::filesystem::path>{*path});
+      layout = readDSparkLayout(file.file(), *target);
+    }
+    if (dsparkDraftLayout(layout) != result.descriptor.draft)
+      throw std::invalid_argument("the DSpark GGUF in draft/ is not the draft the model was described with");
+    const uint64_t before = backend.memoryStats().allocatedBytes;
+    const std::filesystem::path targetDir = root / "target";
+    result.dspark.emplace(loadDSparkWeights(
+        backend, images, *path, layout, &targetDir, result.descriptor.targetSource == TargetSource::Gguf));
+    result.draft.layout = result.descriptor.draft;
+    result.draft.files = result.dspark->files;
+    result.draft.actualAllocatedBytes = metal::allocationDelta(before, backend.memoryStats().allocatedBytes);
+  }
   result.vision = loadVisionWeights(backend, images, vision.get(), experts != nullptr);
 
   std::vector<WeightFileRecord> records(result.targetFiles().begin(),
@@ -150,6 +228,7 @@ static LoadedModel loadPlannedModel(metal::MetalBackend &backend,
   if (result.descriptor.lora)
     result.manifestFingerprintSha256 =
         weightDigest(result.manifestFingerprintSha256 + " target " + result.targetManifestFingerprint());
+  requireCompatibleModel(result);
   return result;
 }
 
@@ -176,6 +255,9 @@ std::string stepCostsKey(const LoadedModel &model, const kv::PageStorage &kvPage
   const SparseRowStore *table = model.streamedTable();
   const bool splitHead =
       std::visit([](const auto &target) { return target.logitsProjection.shape().formats.split; }, model.target);
+  // An OEA build's step costs are its own: its key names the setting.
+  const char *oeaEnv = std::getenv("SPLASH_DS41_OEA");
+  const std::string oeaTag = (oeaEnv && oeaEnv[0]) ? (" oea " + std::string(oeaEnv)) : std::string();
   return "verify budget step costs models " + model.manifestFingerprintSha256 + " kv " +
          std::string(kv::formatName(kvPages.layout().format)) + " state " +
          std::string(ops::formatName(stateStorage.layout().target.format)) + " int8 activations " +
@@ -184,7 +266,7 @@ std::string stepCostsKey(const LoadedModel &model, const kv::PageStorage &kvPage
          std::to_string(experts.capBytes) + " floor " + std::to_string(experts.floorBytes) + " table " +
          std::to_string(table ? table->committedBytes() : 0) + " device " + backend.capabilities().deviceName +
          " macos " + kernel("kern.osproductversion") + " " + kernel("kern.osversion") + " build " +
-         std::string(buildId);
+         std::string(buildId) + oeaTag;
 }
 
 } // namespace splash::model

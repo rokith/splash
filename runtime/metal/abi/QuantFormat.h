@@ -289,6 +289,15 @@ inline constexpr uint32_t quant_prefill_int8_inputs(uint32_t format) {
 }
 #undef QUANT_PREFILL_INT8_INPUTS
 #undef QUANT_PREFILL_INT8_IS
+// Whether the int8 prefill tile takes a format at all: any of the three tables above. DS41's kernels asked this in one
+// question (QUANT_PREFILL_INT8_FORMATS, MLX affine 4/5/8-bit in groups of 64 and Q8_0); it is their union here, so
+// both the per-table planner questions and a single "does the tile take it" stay answerable. MXFP4 is not in the
+// tables: DS41 measured its 32-group staged/prefill128 BF16 NAX path 15-30% faster than INT8 on M5 Ultra (2x the
+// per-32-group fold overhead), so it stays on the BF16 path unless opted in.
+inline constexpr bool quant_prefill_int8_format(uint32_t format) {
+  return quant_prefill_int8_plane_format(format) || quant_prefill_int8_byte_format(format) ||
+         quant_prefill_int8_stage_format(format);
+}
 // The formats of MoE experts whose prefill passes take int8 rows. One scale for 16 inputs folds too often to gain; one
 // for 32 saves a down pass less than rounding its rows takes.
 inline constexpr bool quant_moe_int8_down_format(uint32_t format) {

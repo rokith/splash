@@ -601,6 +601,9 @@ inline void search_row(TargetRow row, device const TargetShardMass *masses,
     record = {merged.maximum, end.key, end.last};
 }
 
+// Where the distribution of each selected row of the sampled lanes ends, one
+// group per row.
+[[max_total_threads_per_threadgroup(SPLASH_TARGET_VOCABULARY_THREADS)]]
 kernel void decode_sample_vocabulary_search(
     device const float *logits [[buffer(0)]],
     device const uint *token_mask [[buffer(1)]],
@@ -1297,10 +1300,16 @@ kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
                               device SplashTreeRow *tree [[buffer(5)]],
                               device SplashLaneRows *lane_rows [[buffer(6)]],
                               constant VerifyRowsParams &params [[buffer(7)]],
-                              uint index [[thread_position_in_threadgroup]]) {
+                              uint3 at3 [[thread_position_in_threadgroup]],
+                              uint3 group [[threads_per_threadgroup]]) {
+  const uint index = at3.x;
+  // 一个线程组至多 1024 线程（Apple GPU 上限），而 64 路 × SPLASH_TARGET_VERIFY_ROWS(32) 的格数是 2048、
+  // 候选数可达 1984：各阶段都按线程组步长循环，线程数取 min(格数, 1024)。曾按 (lane, row) 一一派发，合并
+  // TARGET=32 后既超过 1024 线程上限，也让 index ≥ 1024 的 lane 漏算。
   constexpr uint Lanes = SPLASH_MAXIMUM_BATCH_WIDTH;
   constexpr uint Rows = SPLASH_TARGET_VERIFY_ROWS;
   constexpr uint Candidates = Lanes * (Rows - 1);
+  const uint threads = group.x;
   threadgroup uint first_candidate[Lanes + 1];
   threadgroup float estimate_of[Candidates];
   threadgroup float ranked[Candidates];
@@ -1313,21 +1322,24 @@ kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint count = first_candidate[params.lanes];
-  uint own_lane = 0;
-  if (index < count) {
-    while (index >= first_candidate[own_lane + 1])
-      ++own_lane;
-    estimate_of[index] = scores[own_lane * Rows + 1 + index - first_candidate[own_lane]].y;
+  for (uint i = index; i < count; i += threads) {
+    uint lane = 0;
+    while (i >= first_candidate[lane + 1])
+      ++lane;
+    estimate_of[i] = scores[lane * Rows + 1 + i - first_candidate[lane]].y;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   // Their order by estimate, an earlier one first among equal ones.
-  if (index < count) {
-    const float estimate = estimate_of[index];
+  for (uint i = index; i < count; i += threads) {
+    const float estimate = estimate_of[i];
     uint rank = 0;
     for (uint other = 0; other < count; ++other)
-      rank += estimate_of[other] > estimate || (estimate_of[other] == estimate && other < index);
+      rank += estimate_of[other] > estimate || (estimate_of[other] == estimate && other < i);
+    uint lane = 0;
+    while (i >= first_candidate[lane + 1])
+      ++lane;
     ranked[rank] = estimate;
-    owner_of[rank] = own_lane;
+    owner_of[rank] = lane;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (index == 0) {
@@ -1349,12 +1361,16 @@ kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
   threadgroup_barrier(mem_flags::mem_threadgroup);
   // Preorder: the rows before a row are its ancestors and the branches taken first below their deepest common ancestor,
   // the highest common row of the two ancestors' masks.
-  threadgroup uint placed[Lanes][Rows];
-  const uint lane = index / Rows, row = index % Rows;
-  const bool laid = row < rows[lane];
-  device const SplashTreeRow *lane_tree = trees + lane * Rows;
-  const uint path = laid ? lane_tree[row].ancestors : 0u;
-  if (laid) {
+  // 一个 lane 至多 Rows 个位置（0..Rows-1），用 uchar 存放：32 路 × SPLASH_TARGET_VERIFY_ROWS(32) 行的
+  // uint 数组是 8192 B，加上其余 threadgroup 数组会越过 32 KB 上限（draft_verify_rows 曾报 32776 > 32768）。
+  threadgroup uchar placed[Lanes][Rows];
+  const uint cells = params.lanes * Rows;
+  for (uint cell = index; cell < cells; cell += threads) {
+    const uint lane = cell / Rows, row = cell % Rows;
+    if (row >= rows[lane])
+      continue;
+    device const SplashTreeRow *lane_tree = trees + lane * Rows;
+    const uint path = lane_tree[row].ancestors;
     uint place = 0;
     for (uint other = 0; other < rows[lane]; ++other) {
       const uint other_path = lane_tree[other].ancestors;
@@ -1368,10 +1384,15 @@ kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
       const uint below = ~((2u << common) - 1u);
       place += ctz(other_path & below) < ctz(path & below);
     }
-    placed[lane][row] = place;
+    placed[lane][row] = uchar(place);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (laid) {
+  for (uint cell = index; cell < cells; cell += threads) {
+    const uint lane = cell / Rows, row = cell % Rows;
+    if (row >= rows[lane])
+      continue;
+    device const SplashTreeRow *lane_tree = trees + lane * Rows;
+    const uint path = lane_tree[row].ancestors;
     const uint first = first_row[lane], at = placed[lane][row];
     uint ancestors = 0;
     for (uint bits = path; bits; bits &= bits - 1)
@@ -1383,9 +1404,9 @@ kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
       lane_rows[lane] = {first, rows[lane]};
   }
   // The rows of no lane, whose tokens the embedding still gathers.
-  if (index >= first_row[params.lanes] && index < params.rows) {
-    tokens[index] = tree_tokens[0];
-    tree[index] = {0u, ushort(SPLASH_TREE_ROOT), ushort(0)};
+  for (uint i = first_row[params.lanes] + index; i < params.rows; i += threads) {
+    tokens[i] = tree_tokens[0];
+    tree[i] = {0u, ushort(SPLASH_TREE_ROOT), ushort(0)};
   }
 }
 

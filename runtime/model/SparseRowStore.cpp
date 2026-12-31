@@ -21,6 +21,9 @@
 
 namespace splash::model {
 
+// 功能：校验稀疏表元信息与可选分段偏移的有效性。
+// 参数：无（校验对象自身字段）。
+// 返回值：无；发现非法配置时抛出 std::invalid_argument。
 void SparseRowTable::validate() const {
   if (!rows || !rowBytes) throw std::invalid_argument("streamed table " + name + " has no rows");
   if (rowBytes > kSparseRowMaximumBytes)
@@ -28,8 +31,44 @@ void SparseRowTable::validate() const {
   // Row ids are 32-bit in the GPU's index buffers and the staging slots.
   if (rows > std::numeric_limits<uint32_t>::max())
     throw std::invalid_argument("streamed table " + name + " has more rows than 32-bit ids address");
-  if (rows > (std::numeric_limits<uint64_t>::max() - offset) / rowBytes)
-    throw std::invalid_argument("streamed table " + name + " ends past the largest file offset");
+  if (segments.empty()) {
+    if (rows > (std::numeric_limits<uint64_t>::max() - offset) / rowBytes)
+      throw std::invalid_argument("streamed table " + name + " ends past the largest file offset");
+    return;
+  }
+  uint64_t total = 0;
+  for (const SparseRowSegment &segment : segments) {
+    if (!segment.rows) throw std::invalid_argument("streamed table " + name + " has an empty segment");
+    if (segment.rows > (std::numeric_limits<uint64_t>::max() - segment.offset) / rowBytes)
+      throw std::invalid_argument("streamed table " + name + " segment ends past the largest file offset");
+    if (segment.rows > rows - total)
+      throw std::invalid_argument("streamed table " + name + " segment rows exceed table rows");
+    total += segment.rows;
+  }
+  if (total != rows) throw std::invalid_argument("streamed table " + name + " segment rows do not match table rows");
+}
+
+// 功能：根据逻辑行号返回其在源文件中的字节偏移（兼容单段与多段表）。
+// 参数：id 逻辑行号。
+// 返回值：源文件中的绝对字节偏移。
+uint64_t SparseRowTable::rowOffset(uint32_t id) const noexcept {
+  if (segments.empty()) return offset + uint64_t{id} * rowBytes;
+  uint64_t remaining = id;
+  for (const SparseRowSegment &segment : segments) {
+    if (remaining < segment.rows) return segment.offset + remaining * rowBytes;
+    remaining -= segment.rows;
+  }
+  return offset + uint64_t{id} * rowBytes;
+}
+
+// 功能：返回表所有段中最大的文件结束偏移。
+// 参数：无。
+// 返回值：最大结束字节偏移。
+uint64_t SparseRowTable::maxEndOffset() const noexcept {
+  if (segments.empty()) return offset + rows * rowBytes;
+  uint64_t end = 0;
+  for (const SparseRowSegment &segment : segments) end = std::max(end, segment.offset + segment.rows * rowBytes);
+  return end;
 }
 
 namespace {
@@ -133,8 +172,12 @@ struct SparseRowStore::Impl {
   [[nodiscard]] uint8_t *slotRow(uint32_t slot) const noexcept { return rows.get() + uint64_t{slot} * table.rowBytes; }
 
   void allocate(uint64_t cacheBytes) {
+    const uint64_t resident = reader->residentBytes();
     const uint64_t working = workingBytes(table.rowBytes, options.prefetchRows, options.stageRows);
-    capacity = cacheBytes > working ? static_cast<uint32_t>(cacheRowsFor(cacheBytes - working, table.rowBytes)) : 0;
+    const uint64_t overhead = resident > std::numeric_limits<uint64_t>::max() - working
+                                  ? std::numeric_limits<uint64_t>::max()
+                                  : resident + working;
+    capacity = cacheBytes > overhead ? cacheRowsFor(cacheBytes - overhead, table.rowBytes) : 0;
     if (!capacity) throw std::invalid_argument("the row cache holds no row of " + table.name);
     rows = std::make_unique_for_overwrite<uint8_t[]>(uint64_t{capacity} * table.rowBytes);
     cache.resize(capacity);
@@ -181,8 +224,7 @@ struct SparseRowStore::Impl {
 
   WeightReads readRow(uint32_t id, uint8_t *destination) {
     const auto started = Clock::now();
-    const WeightReads reads =
-        reader->read(table.offset + uint64_t{id} * table.rowBytes, {destination, table.rowBytes});
+    const WeightReads reads = reader->read(table.rowOffset(id), {destination, table.rowBytes});
     readLatency.add(nanosecondsSince(started));
     readBytes.fetch_add(table.rowBytes, std::memory_order_relaxed);
     return reads;
@@ -220,7 +262,7 @@ SparseRowStore::SparseRowStore(SparseRowTable table, std::unique_ptr<RowReader> 
                                SparseRowStoreOptions options) {
   table.validate();
   if (!reader) throw std::invalid_argument("streamed table " + table.name + " has no reader");
-  if (table.offset + table.rows * table.rowBytes > reader->size())
+  if (table.maxEndOffset() > reader->size())
     throw std::invalid_argument("streamed table " + table.name + " ends past its file");
   if (!options.readers) throw std::invalid_argument("streamed table " + table.name + " has no readers");
   const uint64_t cacheBytes = options.cacheBytes;
@@ -237,7 +279,8 @@ const SparseRowTable &SparseRowStore::table() const noexcept { return impl_->tab
 
 uint64_t SparseRowStore::committedBytes() const noexcept {
   return cacheBytesFor(impl_->capacity, impl_->table.rowBytes) +
-         workingBytes(impl_->table.rowBytes, impl_->options.prefetchRows, impl_->options.stageRows);
+         workingBytes(impl_->table.rowBytes, impl_->options.prefetchRows, impl_->options.stageRows) +
+         impl_->reader->residentBytes();
 }
 
 void SparseRowStore::commit() {

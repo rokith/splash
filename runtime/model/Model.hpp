@@ -227,22 +227,31 @@ struct ImageRun final {
   return runs;
 }
 
-// The first rule the spans break, or none. `videoPool` is 0 for a tower that takes no video; `rowBreaks` is its
-// layout's.
+// The first rule the spans break, or none. `patchPixels` is the tower's own patch; `videoPool` is 0 for a tower
+// that takes no video; `rowBreaks` is its layout's; `wholeGrid` is a tower that takes its grid whole
+// (DeepSeek-V4.1's), whose pixels are merged across the grid rather than pooled a patch at a time.
 [[nodiscard]] inline std::optional<std::string_view>
-imageSpansValidationError(std::span<const ImageSpan> spans, size_t promptTokens,
-                          uint32_t patchPixels, uint32_t videoPool, bool rowBreaks) noexcept {
+imageSpansValidationError(std::span<const ImageSpan> spans, size_t promptTokens, uint32_t patchPixels,
+                          uint32_t videoPool, bool rowBreaks, bool wholeGrid) noexcept {
   uint64_t previousEnd = 0;
   for (const ImageSpan &span : spans) {
     const ops::ImageGrid grid = span.grid();
-    if (span.frames != 1 && (!videoPool || span.frames != 2 || span.pool != videoPool))
-      return "image span holds frames the model's tower does not take";
-    if (span.frames == 1 && span.pool != 1)
-      return "an image span of one frame is not pooled";
-    if (!grid.valid() || grid.patches() > ops::kMaximumImagePatches)
-      return "image grid must span whole merged tokens a side and stay within the patch limit";
-    if (span.tokens != grid.promptTokens(rowBreaks))
-      return "image span tokens must equal the merged grid size";
+    if (wholeGrid) {
+      // DeepSeek-V4.1's tower: its own patch, its grid whole merged tokens a side.
+      if (!grid.validFor(true))
+        return "image grid is invalid or exceeds the patch limit";
+      if (span.tokens != grid.tokensFor(true))
+        return "image span tokens must equal the image token count";
+    } else {
+      if (span.frames != 1 && (!videoPool || span.frames != 2 || span.pool != videoPool))
+        return "image span holds frames the model's tower does not take";
+      if (span.frames == 1 && span.pool != 1)
+        return "an image span of one frame is not pooled";
+      if (!grid.valid() || grid.patches() > ops::kMaximumImagePatches)
+        return "image grid must span whole merged tokens a side and stay within the patch limit";
+      if (span.tokens != grid.promptTokens(rowBreaks))
+        return "image span tokens must equal the merged grid size";
+    }
     if (uint64_t{span.contentHeight} > uint64_t{span.gridHeight} * patchPixels ||
         uint64_t{span.contentWidth} > uint64_t{span.gridWidth} * patchPixels)
       return "image content must lie inside its grid";
@@ -491,6 +500,10 @@ struct ModelCapabilities final {
   uint32_t videoPool = 0;
   // Whether a text token stands between two rows of an image's.
   bool imageRowBreaks = false;
+  // Whether the tower takes an image's grid whole (DeepSeek-V4.1's), its tokens counting merged tokens a side.
+  bool imageWholeGrid = false;
+  // 每 lane 一轮最多验证的行数（QwenHybridLayout::verifyRows）：协议的 token batch 与掩码行数随它。
+  uint32_t verifyRows = SPLASH_QWEN_VERIFY_ROWS;
 };
 
 // A disk copy of one block's page. Reads may come from any thread.
@@ -596,8 +609,14 @@ struct ExecutionLimits final {
     return (pages + extentPages - 1) / extentPages * extentPages;
   }
   static constexpr uint32_t maximumStepRows = SPLASH_MAXIMUM_STEP_ROWS;
+  // The most rows of a decode step of `lanes` lanes, each verifying `verifyRows` of its own (a family's
+  // QwenHybridLayout::verifyRows), of the ABI's most rows of a step.
+  [[nodiscard]] static constexpr uint32_t stepRows(uint32_t lanes, uint32_t verifyRows) noexcept {
+    return std::min(lanes * verifyRows, maximumStepRows);
+  }
+  // The same for a default family, its lanes verifying targetVerifyRows a step.
   [[nodiscard]] static constexpr uint32_t stepRows(uint32_t lanes) noexcept {
-    return std::min(lanes * targetVerifyRows, maximumStepRows);
+    return stepRows(lanes, targetVerifyRows);
   }
   // The widths whose step costs a start measures; those between are priced from both neighbours.
   [[nodiscard]] static std::vector<uint32_t> measuredLanes(uint32_t lanes) {
@@ -609,11 +628,18 @@ struct ExecutionLimits final {
   }
   static constexpr uint32_t draftQueryRows = SPLASH_DRAFT_QUERY_ROWS;
   static constexpr uint32_t draftProposalTokens = SPLASH_DRAFT_PROPOSAL_TOKENS;
-  static constexpr uint32_t targetVerifyRows = SPLASH_TARGET_VERIFY_ROWS;
+  static constexpr uint32_t maximumVerifyRows = SPLASH_TARGET_VERIFY_ROWS;
+  // 默认家族（带 GDN / relative attention 的 Qwen 等）每 lane 的 verify 行数；
+  // DeepSeek-V4.1 用 maximumVerifyRows（QwenHybridLayout::verifyRows）。
+  static constexpr uint32_t targetVerifyRows = SPLASH_QWEN_VERIFY_ROWS;
   static constexpr uint32_t draftContextTokens = SPLASH_DRAFT_SLIDING_WINDOW;
   static constexpr uint32_t maximumDraftTargetLayers = 8;
-  static constexpr uint32_t speculativeScratchTokens = SPLASH_SPECULATIVE_SCRATCH_TOKENS;
-  // The retained verify rows, and a last token that never receives a KV row.
+  // 默认家族的推测 KV 行（targetVerifyRows - 1）；ABI 上限为 SPLASH_SPECULATIVE_SCRATCH_TOKENS，
+  // 家族的为其 verifyRows - 1（ModelMemoryProfile::verifyRows）。
+  static constexpr uint32_t speculativeScratchTokens = targetVerifyRows - 1;
+  // One step emits at most its retained verify rows plus a terminal anchor
+  // (a stop token or the last budgeted token) that never receives a KV row:
+  // a default family's. A family's is its verifyRows + 1 (protocolLimitsFor).
   static constexpr uint32_t maximumStepTokens = targetVerifyRows + 1;
   static constexpr uint32_t minimumScoreOptions = 2;
   static constexpr uint32_t maximumScoreOptions = 255;

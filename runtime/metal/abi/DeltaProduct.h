@@ -31,20 +31,20 @@ inline constexpr uint32_t delta_product_channels(uint32_t heads) {
   return heads * (DELTA_PRODUCT_KEY + DELTA_PRODUCT_UPDATES * (DELTA_PRODUCT_KEY + DELTA_PRODUCT_VALUE));
 }
 
-// One layer's decode tape: for SPLASH_TARGET_VERIFY_ROWS rows each, the convolution inputs (bf16), k then v (bf16), the
+// One layer's decode tape: for SPLASH_QWEN_VERIFY_ROWS rows each, the convolution inputs (bf16), k then v (bf16), the
 // decays (fp32) and the betas (fp32).
 inline constexpr uint64_t delta_product_tape_kv_offset(uint32_t heads) {
-  return uint64_t(SPLASH_TARGET_VERIFY_ROWS) * delta_product_channels(heads) * 2;
+  return uint64_t(SPLASH_QWEN_VERIFY_ROWS) * delta_product_channels(heads) * 2;
 }
 inline constexpr uint64_t delta_product_tape_decay_offset(uint32_t heads) {
   return delta_product_tape_kv_offset(heads) +
-         uint64_t(SPLASH_TARGET_VERIFY_ROWS) * heads * DELTA_PRODUCT_UPDATES *
+         uint64_t(SPLASH_QWEN_VERIFY_ROWS) * heads * DELTA_PRODUCT_UPDATES *
              (DELTA_PRODUCT_KEY + DELTA_PRODUCT_VALUE) * 2;
 }
 inline constexpr uint64_t delta_product_tape_beta_offset(uint32_t heads) {
-  return delta_product_tape_decay_offset(heads) + uint64_t(SPLASH_TARGET_VERIFY_ROWS) * heads * 4;
+  return delta_product_tape_decay_offset(heads) + uint64_t(SPLASH_QWEN_VERIFY_ROWS) * heads * 4;
 }
 inline constexpr uint64_t delta_product_tape_layer_bytes(uint32_t heads) {
   return delta_product_tape_beta_offset(heads) +
-         uint64_t(SPLASH_TARGET_VERIFY_ROWS) * heads * DELTA_PRODUCT_UPDATES * 4;
+         uint64_t(SPLASH_QWEN_VERIFY_ROWS) * heads * DELTA_PRODUCT_UPDATES * 4;
 }

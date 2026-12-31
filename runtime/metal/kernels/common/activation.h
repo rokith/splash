@@ -6,6 +6,20 @@ using namespace metal;
 template <class T> inline T splash_silu(T x) {
   return x / (1.0f + fast::exp2(-1.44269504089f * x));
 }
+// HNRow ds41-1.7.7: a float2 silu, for the per-element passes that fold two values at a time.
+inline float2 splash_silu(float2 x) {
+  return x / (1.0f + fast::exp2(-1.44269504089f * x));
+}
+// silu(gate) * up of a SwiGLU whose experts clamp their inputs where limit
+// > 0, as DeepSeek-V4.1's do: up to [-limit, limit] and gate to at most
+// limit. Without the clamp, up * splash_silu(gate).
+inline float splash_swiglu(float up, float gate, float limit) {
+  if (limit > 0.0f) {
+    up = clamp(up, -limit, limit);
+    gate = min(gate, limit);
+  }
+  return up * splash_silu(gate);
+}
 template <class T> inline T splash_sigmoid(T x) {
   return 1.0f / (1.0f + fast::exp2(-1.44269504089f * x));
 }

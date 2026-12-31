@@ -59,9 +59,14 @@ template <typename CacheElement, uint HeadDim> constexpr uint splash_kv_data_byt
 }
 template <typename CacheElement, uint HeadDim> constexpr uint splash_kv_scale_bytes() {
   using Format = SplashKvFormat<CacheElement>;
-  static_assert(!Format::ScaleBlock || HeadDim % Format::ScaleBlock == 0, "a head holds whole scale blocks");
-  return Format::TokenScales ? sizeof(typename Format::Scale)
-                             : Format::ScaleBlock ? HeadDim / Format::ScaleBlock * sizeof(typename Format::Scale) : 0;
+  if constexpr (Format::TokenScales) {
+    return sizeof(typename Format::Scale);
+  } else if constexpr (Format::ScaleBlock == 0) {
+    return 0u;
+  } else {
+    static_assert(HeadDim % Format::ScaleBlock == 0, "a head holds whole scale blocks");
+    return HeadDim / Format::ScaleBlock * sizeof(typename Format::Scale);
+  }
 }
 
 template <typename CacheElement, bool ValuesTokenMajor> constexpr bool splash_kv_in_blocks() {

@@ -931,7 +931,8 @@ void verifyRowsLayout(MetalBackend &backend) {
   uint32_t short_ = 0, floored = 0;
   for (uint32_t trial = 0; trial < 600; ++trial) {
     const uint32_t lanes = lanesOf(trial);
-    const uint32_t cap = 1 + random.next() % kBlock;
+    // A step holds at most SPLASH_MAXIMUM_STEP_ROWS rows, so the deepest tree a lane draws is narrower at more lanes.
+    const uint32_t cap = 1 + random.next() % std::min(kBlock, SPLASH_MAXIMUM_STEP_ROWS / lanes);
     const uint32_t rows = lanes + random.next() % (lanes * cap - lanes + 1);
     std::vector<DrawnTree> trees;
     const DraftSelectorBuffers b = verifyBuffers(backend, lanes, rows);

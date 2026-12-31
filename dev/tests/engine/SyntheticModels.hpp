@@ -70,8 +70,10 @@ inline PlannedModel plannedModel(model::DraftAttentionHeads draftHeads = {}) {
 inline engine::RuntimeResourcesConfig loadableConfig(const char *metallibPath, const std::filesystem::path &root,
                                                      const std::string &name,
                                                      model::DraftAttentionHeads draftHeads = {},
-                                                     SyntheticFill fill = SyntheticFill::Zeros) {
-  const PlannedModel planned = plannedModel(draftHeads);
+                                                     SyntheticFill fill = SyntheticFill::Zeros, bool draft = true) {
+  PlannedModel planned = plannedModel(draftHeads);
+  // A model installed without a draft (--draft-model none).
+  if (!draft) planned.draft = {};
   static_cast<void>(test::writeSyntheticModel(root, planned.target, planned.draft, planned.vision, fill));
   engine::RuntimeResourcesConfig config;
   config.metallibPath = metallibPath;
@@ -88,6 +90,13 @@ inline engine::RuntimeResourcesConfig loadableConfig(const char *metallibPath, c
   // then serve a smaller context.
   config.aneFfn.enabled = false;
   return config;
+}
+
+// LoadableConfig above, installed without its draft when `draft` is false.
+inline engine::RuntimeResourcesConfig loadableConfig(const char *metallibPath, const std::filesystem::path &root,
+                                                     const std::string &name, model::DraftAttentionHeads draftHeads,
+                                                     bool draft) {
+  return loadableConfig(metallibPath, root, name, draftHeads, SyntheticFill::Zeros, draft);
 }
 
 // A local volume of 1000 GiB with `availableBytes` free, which leaves the
