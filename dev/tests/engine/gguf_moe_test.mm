@@ -1794,7 +1794,6 @@ void rankApart(std::vector<float> &input, const Model &m, std::mt19937 &rng) {
 int chunkedSlots(MetalBackend &backend) {
   std::mt19937 rng(167);
   const MoeShape shape = kShape;
-  const auto sigma = [](uint32_t expert) { return (expert * 7 + 3) % kExperts; };
   Buffers b = randomRows(backend, kMaximumRows, rng);
   int failures = 0;
   for (const bool upInGateFormats : {false, true}) {
@@ -1804,18 +1803,19 @@ int chunkedSlots(MetalBackend &backend) {
       uploadRows(backend, b);
       BlockMoeWeights chunked = chunkedWeights(backend, m, kMultiChunkFloorSlots, kMultiChunkSlots);
       std::vector<uint32_t> table(kExperts);
-      std::vector<float> router(m.router.values.size()), bias(kShape.selectionBias ? kExperts : 0),
-          scales(m.scales.size());
+      // A SqrtSoftplus router ranks by its weight plus makeModel's selection bias even when the shape's Sigmoid
+      // selection bias is off, so that bias is permuted with the router rows too.
+      const bool hasRankingBias = kShape.selectionBias || kBiasedRouter;
+      std::vector<float> router(m.router.values.size()), bias(hasRankingBias ? kExperts : 0), scales(m.scales.size());
       for (uint32_t expert = 0; expert < kExperts; ++expert) {
-        const uint32_t from = table[expert] = sigma(expert);
+        const uint32_t from = table[expert] = (expert * 7 + 3) % kExperts;
         std::copy_n(m.router.row(from), kHidden, router.begin() + uint64_t{expert} * kHidden);
-        if (!bias.empty()) bias[expert] = m.bias[from];
+        if (!bias.empty()) bias[expert] = kBiasedRouter ? m.selectionBias.row(0)[from] : m.bias[from];
         for (uint32_t z = 0; z < 3; ++z) scales[z * kExperts + expert] = float(m.scale(z, from));
       }
       chunked.slotTable = upload(backend, table.data(), table.size() * sizeof(uint32_t), "permuted-slots");
       chunked.router = floatSegment(backend, router, kExperts, kHidden);
-      if (!bias.empty())
-        chunked.selectionBias = upload(backend, bias.data(), bias.size() * sizeof(float), "permuted-bias");
+      if (!bias.empty()) chunked.selectionBias = upload(backend, bias.data(), bias.size() * sizeof(float), "permuted-bias");
       chunked.expertScales = upload(backend, scales.data(), scales.size() * sizeof(float), "permuted-scales");
       std::vector<MoePlan> plans;
       for (const uint32_t lanes : checkedLanes(SPLASH_MAXIMUM_BATCH_WIDTH))
@@ -1823,12 +1823,15 @@ int chunkedSlots(MetalBackend &backend) {
       for (const uint32_t rows : {33u, kRaggedChunkRows})
         for (const MoeConfig &config : wideTilePasses(backend)) plans.push_back(MoE::plan(shape, rows, config));
       int tileFailures = 0;
-      for (const MoePlan &plan : plans)
-        if (stepOutput(backend, b, m.weights, plan) != stepOutput(backend, b, chunked, plan)) {
+      for (const MoePlan &plan : plans) {
+        const auto whole = stepOutput(backend, b, m.weights, plan);
+        const auto parts = stepOutput(backend, b, chunked, plan);
+        if (whole != parts) {
           printf("  chunked slots, %u rows%s: the output differs from one chunk's FAIL\n", plan.rows(),
                  plan.configuration().matrixTile ? " on the matrix tile" : "");
           ++tileFailures;
         }
+      }
       printf("%-20s %s a floor of %u slots and chunks of %u, permuted slots, decode at the checked lanes of "
              "B1-%u and prefill 33/%u: %s\n",
              formatNames(m).c_str(), matrixTile(backend) ? "both    " : "staged  ", kMultiChunkFloorSlots, kMultiChunkSlots, SPLASH_MAXIMUM_BATCH_WIDTH, kRaggedChunkRows,

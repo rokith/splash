@@ -894,7 +894,9 @@ void treeAgainstChains(id<MTLDevice> device, id<MTLCommandQueue> queue, const Pi
 // The tree rows of no lane hold 0xFF, so that a lane that took another's would show.
 void raggedTrees(id<MTLDevice> device, id<MTLCommandQueue> queue, const Pipelines &pipelines, Shape shape,
                  uint32_t committed, uint32_t splits, bool qualityGate) {
-  constexpr uint32_t kBound = SPLASH_TARGET_VERIFY_ROWS;
+  // The ragged-tree lanes hold at most the 16 rows a tree's chain can name; with the 32-row ABI verify block,
+  // four lanes of 32 rows at two parts would list more splits than SPLASH_ATTENTION_LISTED_SPLITS holds.
+  constexpr uint32_t kBound = SPLASH_DRAFT_LONG_QUERY_ROWS;
   // A chain with a branch, two children a row, a chain with two branches, and two children a row again.
   const std::array<std::vector<int>, 4> kParents{
       std::vector<int>{-1, 0, 1, 2, 3, 4, 5, 6, 2, 8, 9, 10, 11, 12, 13, 14}, std::vector<int>{-1, 0, 0, 1, 1},
